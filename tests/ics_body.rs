@@ -724,6 +724,19 @@ use oxideav_aac::scale_factor_data::ErScaleFactorData;
 const AOT_ER_AAC_LC: u8 = 17;
 const FS_44100_IDX: u8 = 4;
 
+/// Append every bit written to `part` onto `bw`.
+fn append_bits(bw: &mut BitWriter, part: BitWriter) {
+    let mut left = part.bit_position();
+    for byte in part.finish() {
+        let n = left.min(8) as u32;
+        if n == 0 {
+            break;
+        }
+        bw.write_u32(u32::from(byte) >> (8 - n), n);
+        left -= u64::from(n);
+    }
+}
+
 /// Build a one-section ER scale_factor_data() carrying a single DPCM
 /// scalefactor band so the body parses end to end.
 fn make_er_sf(global_gain: u8) -> ErScaleFactorData {
@@ -766,14 +779,23 @@ fn er_ics_body_full_resilience_round_geometry() {
     section
         .write_er(&mut bw, WindowSequence::OnlyLong, 1)
         .unwrap();
+    // §4.5.2.4.2: the category-1 fields of the RVLC block here, its
+    // codewords (category 2) behind the rest of the category-1 run.
+    let mut codewords = BitWriter::new();
     er_sf
-        .write(&mut bw, &section.sfb_cb, WindowSequence::OnlyLong)
+        .write_categories(
+            &mut bw,
+            &mut codewords,
+            &section.sfb_cb,
+            WindowSequence::OnlyLong,
+        )
         .unwrap();
     bw.write_u32(0, 1); // pulse_data_present
     bw.write_u32(0, 1); // tns_data_present
     bw.write_u32(0, 1); // gain_control_data_present
     bw.write_u32(123, 14); // length_of_reordered_spectral_data
     bw.write_u32(17, 6); // length_of_longest_codeword
+    append_bits(&mut bw, codewords);
     let buf = bw.finish();
 
     let mut br = BitReader::new(&buf);
@@ -815,12 +837,21 @@ fn er_ics_body_scalefactor_only_no_spectral_lengths() {
     ics.write(&mut bw, AOT_ER_AAC_LC, FS_44100_IDX, false)
         .unwrap();
     section.write(&mut bw, WindowSequence::OnlyLong, 1).unwrap(); // non-ER section
+    // §4.5.2.4.2: the category-1 fields of the RVLC block here, its
+    // codewords (category 2) behind the rest of the category-1 run.
+    let mut codewords = BitWriter::new();
     er_sf
-        .write(&mut bw, &section.sfb_cb, WindowSequence::OnlyLong)
+        .write_categories(
+            &mut bw,
+            &mut codewords,
+            &section.sfb_cb,
+            WindowSequence::OnlyLong,
+        )
         .unwrap();
     bw.write_u32(0, 1);
     bw.write_u32(0, 1);
     bw.write_u32(0, 1);
+    append_bits(&mut bw, codewords);
     let buf = bw.finish();
 
     let mut br = BitReader::new(&buf);
@@ -853,14 +884,23 @@ fn er_ics_body_shared_info_cpe_form() {
     section
         .write_er(&mut bw, WindowSequence::OnlyLong, 1)
         .unwrap();
+    // §4.5.2.4.2: the category-1 fields of the RVLC block here, its
+    // codewords (category 2) behind the rest of the category-1 run.
+    let mut codewords = BitWriter::new();
     er_sf
-        .write(&mut bw, &section.sfb_cb, WindowSequence::OnlyLong)
+        .write_categories(
+            &mut bw,
+            &mut codewords,
+            &section.sfb_cb,
+            WindowSequence::OnlyLong,
+        )
         .unwrap();
     bw.write_u32(0, 1);
     bw.write_u32(0, 1);
     bw.write_u32(0, 1);
     bw.write_u32(50, 14);
     bw.write_u32(9, 6);
+    append_bits(&mut bw, codewords);
     let buf = bw.finish();
 
     let mut br = BitReader::new(&buf);

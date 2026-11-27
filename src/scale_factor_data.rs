@@ -916,6 +916,273 @@ impl ErScaleFactorData {
 
         // ---- RVLC part (Table 4.53): base deltas + ESC bookkeeping.
         let rvlc_start = reader.bit_position();
+        let mut part = RvlcPart::decode(reader, sfb_cb, None)?;
+
+        // The RVLC part length must match the transmitted field.
+        let rvlc_consumed = reader.bit_position() - rvlc_start;
+        if rvlc_consumed != len_rvlc_sf {
+            return Err(Error::RvlcScaleFactorDataInvalid);
+        }
+
+        // ---- Escape part (Table 4.53): optional second pass.
+        let sf_escapes_present = reader.read_u32(1).map_err(|_| Error::UnexpectedEnd)? != 0;
+        let mut is_last_esc: Option<u8> = None;
+        if sf_escapes_present {
+            let len_escapes = u64::from(
+                reader
+                    .read_u32(LENGTH_OF_RVLC_ESCAPES_BITS)
+                    .map_err(|_| Error::UnexpectedEnd)?,
+            );
+            let esc_start = reader.bit_position();
+            is_last_esc = part.decode_escapes(reader)?;
+            let esc_consumed = reader.bit_position() - esc_start;
+            if esc_consumed != len_escapes {
+                return Err(Error::RvlcScaleFactorDataInvalid);
+            }
+        }
+
+        // ---- PNS backward seed.
+        //
+        // Table 4.53 resets `noise_used = 0` immediately before
+        // `sf_escapes_present` and re-derives it inside the escape
+        // loop's `if (!noise_used)` arm. The terminal
+        // `if (noise_used) dpcm_noise_last_position` therefore fires
+        // *only* when both a PNS band is present **and**
+        // `sf_escapes_present == 1` (the escape loop — and its
+        // `noise_used = 1` — is wholly inside `if (sf_escapes_present)`).
+        // A PNS frame with no escapes carries no `dpcm_noise_last_position`.
+        let dpcm_noise_last_position = if part.noise_used && sf_escapes_present {
+            Some(
+                reader
+                    .read_u32(NOISE_PCM_BITS)
+                    .map_err(|_| Error::UnexpectedEnd)? as u16,
+            )
+        } else {
+            None
+        };
+
+        Ok(part.finish(
+            sf_concealment,
+            rev_global_gain,
+            is_last_esc,
+            dpcm_noise_last_position,
+        ))
+    }
+
+    /// Read the error-sensitivity-category-1 fields of an RVLC
+    /// `scale_factor_data()` as an ER payload stores them
+    /// (§4.5.2.4.2, the category table of §4.5.2.4.1): the block's
+    /// data elements other than the `rvlc_cod_sf` / `rvlc_esc_sf`
+    /// codewords, in their syntax order — `sf_concealment`,
+    /// `rev_global_gain`, `length_of_rvlc_sf`, the 9-bit
+    /// `dpcm_noise_nrg` start value when a PNS band exists,
+    /// `sf_escapes_present`, `length_of_rvlc_escapes` and
+    /// `dpcm_noise_last_position`. The codewords follow as the
+    /// category-2 instance, behind the rest of the channel stream's
+    /// category-1 data: [`ErScaleFactorHead::parse_codewords`].
+    pub fn parse_category_1(
+        reader: &mut BitReader<'_>,
+        sfb_cb: &[Vec<u8>],
+        window_sequence: WindowSequence,
+    ) -> Result<ErScaleFactorHead> {
+        let bit = |reader: &mut BitReader<'_>| -> Result<bool> {
+            Ok(reader.read_u32(1).map_err(|_| Error::UnexpectedEnd)? != 0)
+        };
+        let sf_concealment = bit(reader)?;
+        let rev_global_gain = reader.read_u32(8).map_err(|_| Error::UnexpectedEnd)? as u8;
+        let len_rvlc_sf = reader
+            .read_u32(length_of_rvlc_sf_bits(window_sequence))
+            .map_err(|_| Error::UnexpectedEnd)?;
+        let noise_used = sfb_cb.iter().flatten().any(|&cb| is_noise(cb));
+        let noise_pcm = if noise_used {
+            Some(
+                reader
+                    .read_u32(NOISE_PCM_BITS)
+                    .map_err(|_| Error::UnexpectedEnd)? as u16,
+            )
+        } else {
+            None
+        };
+        let sf_escapes_present = bit(reader)?;
+        let len_escapes = if sf_escapes_present {
+            reader
+                .read_u32(LENGTH_OF_RVLC_ESCAPES_BITS)
+                .map_err(|_| Error::UnexpectedEnd)?
+        } else {
+            0
+        };
+        let dpcm_noise_last_position = if noise_used && sf_escapes_present {
+            Some(
+                reader
+                    .read_u32(NOISE_PCM_BITS)
+                    .map_err(|_| Error::UnexpectedEnd)? as u16,
+            )
+        } else {
+            None
+        };
+        Ok(ErScaleFactorHead {
+            sf_concealment,
+            rev_global_gain,
+            len_rvlc_sf,
+            noise_pcm,
+            sf_escapes_present,
+            len_escapes,
+            dpcm_noise_last_position,
+        })
+    }
+
+    /// Write the block as an ER payload stores it: the category-1
+    /// fields onto `category_1` and the `rvlc_cod_sf` / `rvlc_esc_sf`
+    /// codewords onto `category_2` — the inverse of
+    /// [`Self::parse_category_1`] +
+    /// [`ErScaleFactorHead::parse_codewords`].
+    pub fn write_categories(
+        &self,
+        category_1: &mut BitWriter,
+        category_2: &mut BitWriter,
+        sfb_cb: &[Vec<u8>],
+        window_sequence: WindowSequence,
+    ) -> Result<()> {
+        let parts = self.encode_parts(sfb_cb, false)?;
+        category_1.write_u32(u32::from(self.sf_concealment), 1);
+        category_1.write_u32(u32::from(self.rev_global_gain), 8);
+        // length_of_rvlc_sf counts the PNS start value with the
+        // codewords, wherever the 9 bits are stored.
+        let pcm_bits = if parts.noise_pcm.is_some() {
+            u64::from(NOISE_PCM_BITS)
+        } else {
+            0
+        };
+        let field_bits = length_of_rvlc_sf_bits(window_sequence);
+        let len_rvlc_sf = parts.rvlc_len + pcm_bits;
+        if len_rvlc_sf >= (1u64 << field_bits) {
+            return Err(Error::RvlcScaleFactorDataInvalid);
+        }
+        category_1.write_u32(len_rvlc_sf as u32, field_bits);
+        if let Some(pcm) = parts.noise_pcm {
+            category_1.write_u32(u32::from(pcm), NOISE_PCM_BITS);
+        }
+        category_1.write_u32(u32::from(parts.esc.is_some()), 1);
+        if let Some((_, len)) = &parts.esc {
+            category_1.write_u32(*len as u32, LENGTH_OF_RVLC_ESCAPES_BITS);
+        }
+        if let Some(pcm) = self.noise_seed(parts.noise_pcm.is_some(), parts.esc.is_some())? {
+            category_1.write_u32(u32::from(pcm), NOISE_PCM_BITS);
+        }
+        append_bits(category_2, parts.rvlc_len, &parts.rvlc);
+        if let Some((bits, len)) = &parts.esc {
+            append_bits(category_2, *len, bits);
+        }
+        Ok(())
+    }
+
+    /// The `dpcm_noise_last_position` to write, validated: present
+    /// exactly when a PNS band exists and escapes are present.
+    fn noise_seed(&self, noise_used: bool, any_escape: bool) -> Result<Option<u16>> {
+        match (noise_used && any_escape, self.dpcm_noise_last_position) {
+            (true, Some(pcm)) if u32::from(pcm) < (1u32 << NOISE_PCM_BITS) => Ok(Some(pcm)),
+            (false, None) => Ok(None),
+            _ => Err(Error::RvlcScaleFactorDataInvalid),
+        }
+    }
+}
+
+/// The error-sensitivity-category-1 fields of an RVLC
+/// `scale_factor_data()` ([`ErScaleFactorData::parse_category_1`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ErScaleFactorHead {
+    /// `sf_concealment`.
+    pub sf_concealment: bool,
+    /// `rev_global_gain`.
+    pub rev_global_gain: u8,
+    /// `length_of_rvlc_sf`: bits of the RVLC data part, the 9-bit PNS
+    /// start value included.
+    pub len_rvlc_sf: u32,
+    /// The first PNS band's `dpcm_noise_nrg` start value.
+    pub noise_pcm: Option<u16>,
+    /// `sf_escapes_present`.
+    pub sf_escapes_present: bool,
+    /// `length_of_rvlc_escapes` (0 without escapes).
+    pub len_escapes: u32,
+    /// `dpcm_noise_last_position`.
+    pub dpcm_noise_last_position: Option<u16>,
+}
+
+impl ErScaleFactorHead {
+    /// Bits of the category-2 instance: the `rvlc_cod_sf` codewords
+    /// (the RVLC data part less the PNS start value stored in
+    /// category 1) and the `rvlc_esc_sf` codewords.
+    pub fn codeword_bits(&self) -> Result<u64> {
+        let pcm = if self.noise_pcm.is_some() {
+            NOISE_PCM_BITS
+        } else {
+            0
+        };
+        let rvlc = self
+            .len_rvlc_sf
+            .checked_sub(pcm)
+            .ok_or(Error::RvlcScaleFactorDataInvalid)?;
+        Ok(u64::from(rvlc) + u64::from(self.len_escapes))
+    }
+
+    /// Decode the category-2 instance — `reader` positioned at its
+    /// first `rvlc_cod_sf` — into the complete block. Both length
+    /// fields are checked against the bits consumed.
+    pub fn parse_codewords(
+        &self,
+        reader: &mut BitReader<'_>,
+        sfb_cb: &[Vec<u8>],
+    ) -> Result<ErScaleFactorData> {
+        let pcm_bits = if self.noise_pcm.is_some() {
+            u64::from(NOISE_PCM_BITS)
+        } else {
+            0
+        };
+        let start = reader.bit_position();
+        let mut part = RvlcPart::decode(reader, sfb_cb, Some(self.noise_pcm))?;
+        if reader.bit_position() - start + pcm_bits != u64::from(self.len_rvlc_sf) {
+            return Err(Error::RvlcScaleFactorDataInvalid);
+        }
+        let mut is_last_esc = None;
+        if self.sf_escapes_present {
+            let start = reader.bit_position();
+            is_last_esc = part.decode_escapes(reader)?;
+            if reader.bit_position() - start != u64::from(self.len_escapes) {
+                return Err(Error::RvlcScaleFactorDataInvalid);
+            }
+        }
+        Ok(part.finish(
+            self.sf_concealment,
+            self.rev_global_gain,
+            is_last_esc,
+            self.dpcm_noise_last_position,
+        ))
+    }
+}
+
+/// The RVLC data part of the block while it is being decoded.
+struct RvlcPart {
+    /// `base[g]` mirrors `entries[g]`.
+    base: Vec<Vec<ScaleFactorEntry>>,
+    /// `(group, index_within_group)` of each record that is at
+    /// ESC_FLAG and must read an escape (in band-walk order). The
+    /// first-PNS-PCM record is never escaped.
+    esc_records: Vec<(usize, usize)>,
+    is_last_base: Option<i8>,
+    noise_used: bool,
+}
+
+impl RvlcPart {
+    /// Walk the bands reading one `rvlc_cod_sf` each. The first PNS
+    /// band's 9-bit start value is read in place (`stored_pcm ==
+    /// None`, the syntax order) or taken from `stored_pcm` (the ER
+    /// category order, where it sits with the category-1 fields).
+    fn decode(
+        reader: &mut BitReader<'_>,
+        sfb_cb: &[Vec<u8>],
+        stored_pcm: Option<Option<u16>>,
+    ) -> Result<Self> {
         let mut intensity_used = false;
         let mut noise_used = false;
         // base[g] mirrors entries[g]; esc_band flags which records
@@ -942,10 +1209,13 @@ impl ErScaleFactorData {
                 } else if is_noise(cb) {
                     if !noise_used {
                         noise_used = true;
-                        let pcm = reader
-                            .read_u32(NOISE_PCM_BITS)
-                            .map_err(|_| Error::UnexpectedEnd)?
-                            as u16;
+                        let pcm = match stored_pcm {
+                            None => reader
+                                .read_u32(NOISE_PCM_BITS)
+                                .map_err(|_| Error::UnexpectedEnd)?
+                                as u16,
+                            Some(pcm) => pcm.ok_or(Error::RvlcScaleFactorDataInvalid)?,
+                        };
                         ScaleFactorEntry::NoisePcm(pcm)
                     } else {
                         let d = crate::rvlc::rvlc_decode(reader)?;
@@ -974,92 +1244,78 @@ impl ErScaleFactorData {
             is_last_base = Some(d);
         }
 
-        // The RVLC part length must match the transmitted field.
-        let rvlc_consumed = reader.bit_position() - rvlc_start;
-        if rvlc_consumed != len_rvlc_sf {
-            return Err(Error::RvlcScaleFactorDataInvalid);
+        Ok(RvlcPart {
+            base,
+            esc_records,
+            is_last_base,
+            noise_used,
+        })
+    }
+
+    /// Read one `rvlc_esc_sf` per ESC_FLAG record, in walk order, and
+    /// fold it into the base delta; returns the escape of
+    /// `dpcm_is_last_position`, which closes the escape part.
+    fn decode_escapes(&mut self, reader: &mut BitReader<'_>) -> Result<Option<u8>> {
+        for &(g, i) in &self.esc_records {
+            let mag = crate::rvlc::rvlc_esc_decode(reader)?;
+            let folded = match self.base[g][i] {
+                ScaleFactorEntry::Dpcm(d) => ScaleFactorEntry::Dpcm(fold_escape(d, mag)),
+                ScaleFactorEntry::Intensity(d) => ScaleFactorEntry::Intensity(fold_escape(d, mag)),
+                ScaleFactorEntry::NoiseDpcm(d) => ScaleFactorEntry::NoiseDpcm(fold_escape(d, mag)),
+                // A NoisePcm record is never recorded as an escape.
+                ScaleFactorEntry::NoisePcm(_) => {
+                    return Err(Error::RvlcScaleFactorDataInvalid);
+                }
+            };
+            self.base[g][i] = folded;
         }
-
-        // ---- Escape part (Table 4.53): optional second pass.
-        let sf_escapes_present = reader.read_u32(1).map_err(|_| Error::UnexpectedEnd)? != 0;
-        let mut is_last_esc: Option<u8> = None;
-        if sf_escapes_present {
-            let len_escapes = u64::from(
-                reader
-                    .read_u32(LENGTH_OF_RVLC_ESCAPES_BITS)
-                    .map_err(|_| Error::UnexpectedEnd)?,
-            );
-            let esc_start = reader.bit_position();
-            // Read one escape per recorded ESC_FLAG band, in walk order,
-            // and fold it into the base delta.
-            for &(g, i) in &esc_records {
-                let mag = crate::rvlc::rvlc_esc_decode(reader)?;
-                let folded = match base[g][i] {
-                    ScaleFactorEntry::Dpcm(d) => ScaleFactorEntry::Dpcm(fold_escape(d, mag)),
-                    ScaleFactorEntry::Intensity(d) => {
-                        ScaleFactorEntry::Intensity(fold_escape(d, mag))
-                    }
-                    ScaleFactorEntry::NoiseDpcm(d) => {
-                        ScaleFactorEntry::NoiseDpcm(fold_escape(d, mag))
-                    }
-                    // A NoisePcm record is never recorded as an escape.
-                    ScaleFactorEntry::NoisePcm(_) => {
-                        return Err(Error::RvlcScaleFactorDataInvalid);
-                    }
-                };
-                base[g][i] = folded;
-            }
-            // `dpcm_is_last_position` escape closes the escape part.
-            if let Some(d) = is_last_base
-                && d.abs() == crate::rvlc::RVLC_ESC_FLAG
-            {
-                let mag = crate::rvlc::rvlc_esc_decode(reader)?;
-                is_last_esc = Some(mag);
-            }
-            let esc_consumed = reader.bit_position() - esc_start;
-            if esc_consumed != len_escapes {
-                return Err(Error::RvlcScaleFactorDataInvalid);
-            }
+        if let Some(d) = self.is_last_base
+            && d.abs() == crate::rvlc::RVLC_ESC_FLAG
+        {
+            return Ok(Some(crate::rvlc::rvlc_esc_decode(reader)?));
         }
+        Ok(None)
+    }
 
-        // ---- PNS backward seed.
-        //
-        // Table 4.53 resets `noise_used = 0` immediately before
-        // `sf_escapes_present` and re-derives it inside the escape
-        // loop's `if (!noise_used)` arm. The terminal
-        // `if (noise_used) dpcm_noise_last_position` therefore fires
-        // *only* when both a PNS band is present **and**
-        // `sf_escapes_present == 1` (the escape loop — and its
-        // `noise_used = 1` — is wholly inside `if (sf_escapes_present)`).
-        // A PNS frame with no escapes carries no `dpcm_noise_last_position`.
-        let dpcm_noise_last_position = if noise_used && sf_escapes_present {
-            Some(
-                reader
-                    .read_u32(NOISE_PCM_BITS)
-                    .map_err(|_| Error::UnexpectedEnd)? as u16,
-            )
-        } else {
-            None
-        };
-
+    fn finish(
+        self,
+        sf_concealment: bool,
+        rev_global_gain: u8,
+        is_last_esc: Option<u8>,
+        dpcm_noise_last_position: Option<u16>,
+    ) -> ErScaleFactorData {
         // Fold the intensity-last backward seed (with its escape).
-        let dpcm_is_last_position = is_last_base.map(|d| {
+        let dpcm_is_last_position = self.is_last_base.map(|d| {
             let folded = match is_last_esc {
                 Some(mag) => fold_escape(d, mag),
                 None => d,
             };
             i16::from(folded)
         });
-
-        Ok(ErScaleFactorData {
+        ErScaleFactorData {
             sf_concealment,
             rev_global_gain,
-            data: ScaleFactorData { entries: base },
+            data: ScaleFactorData { entries: self.base },
             dpcm_is_last_position,
             dpcm_noise_last_position,
-        })
+        }
     }
+}
 
+/// The parts of an encoded RVLC `scale_factor_data()`.
+struct EncodedRvlc {
+    /// The RVLC data part and its length in bits.
+    rvlc: Vec<u8>,
+    rvlc_len: u64,
+    /// The PNS start value when it was kept out of `rvlc`.
+    noise_pcm: Option<u16>,
+    /// The escape data part and its length in bits, when any escape
+    /// is needed.
+    esc: Option<(Vec<u8>, u64)>,
+    noise_used: bool,
+}
+
+impl ErScaleFactorData {
     /// Encode an error-resilient `scale_factor_data()` onto `writer`,
     /// the inverse of [`ErScaleFactorData::parse`].
     ///
@@ -1079,12 +1335,45 @@ impl ErScaleFactorData {
         sfb_cb: &[Vec<u8>],
         window_sequence: WindowSequence,
     ) -> Result<()> {
+        let parts = self.encode_parts(sfb_cb, true)?;
+        writer.write_u32(u32::from(self.sf_concealment), 1);
+        writer.write_u32(u32::from(self.rev_global_gain), 8);
+        let field_bits = length_of_rvlc_sf_bits(window_sequence);
+        if parts.rvlc_len >= (1u64 << field_bits) {
+            return Err(Error::RvlcScaleFactorDataInvalid);
+        }
+        writer.write_u32(parts.rvlc_len as u32, field_bits);
+        append_bits(writer, parts.rvlc_len, &parts.rvlc);
+
+        // ---- Escape part.
+        writer.write_u32(u32::from(parts.esc.is_some()), 1);
+        if let Some((bits, len)) = &parts.esc {
+            writer.write_u32(*len as u32, LENGTH_OF_RVLC_ESCAPES_BITS);
+            append_bits(writer, *len, bits);
+        }
+
+        // ---- PNS backward seed.
+        //
+        // Per Table 4.53 the terminal `dpcm_noise_last_position` is
+        // present only when a PNS band exists **and**
+        // `sf_escapes_present == 1` (the spec re-derives `noise_used`
+        // inside the escape loop, which only runs when escapes are
+        // present). So the seed must be `Some` exactly when
+        // `noise_used && any_escape`, and `None` otherwise — any other
+        // combination cannot be represented on the wire.
+        if let Some(pcm) = self.noise_seed(parts.noise_used, parts.esc.is_some())? {
+            writer.write_u32(u32::from(pcm), NOISE_PCM_BITS);
+        }
+        Ok(())
+    }
+
+    /// Encode the RVLC and escape data parts. `inline_pcm` keeps the
+    /// first PNS band's 9-bit start value inside the RVLC part (the
+    /// syntax order); otherwise it is returned on its own.
+    fn encode_parts(&self, sfb_cb: &[Vec<u8>], inline_pcm: bool) -> Result<EncodedRvlc> {
         if self.data.entries.len() != sfb_cb.len() {
             return Err(Error::RvlcScaleFactorDataInvalid);
         }
-
-        writer.write_u32(u32::from(self.sf_concealment), 1);
-        writer.write_u32(u32::from(self.rev_global_gain), 8);
 
         // Build the RVLC part into a scratch writer first so its bit
         // length is known for `length_of_rvlc_sf`. Collect the escape
@@ -1093,6 +1382,7 @@ impl ErScaleFactorData {
         let mut escapes: Vec<u8> = Vec::new();
         let mut intensity_used = false;
         let mut noise_used = false;
+        let mut noise_pcm = None;
 
         for (group_entries, group_cb) in self.data.entries.iter().zip(sfb_cb.iter()) {
             let mut entry_iter = group_entries.iter();
@@ -1114,7 +1404,11 @@ impl ErScaleFactorData {
                             return Err(Error::RvlcScaleFactorDataInvalid);
                         }
                         noise_used = true;
-                        rvlc_part.write_u32(u32::from(*pcm), NOISE_PCM_BITS);
+                        if inline_pcm {
+                            rvlc_part.write_u32(u32::from(*pcm), NOISE_PCM_BITS);
+                        } else {
+                            noise_pcm = Some(*pcm);
+                        }
                     }
                     (ScaleFactorEntry::NoiseDpcm(d), cb) if is_noise(cb) => {
                         if !noise_used {
@@ -1148,19 +1442,11 @@ impl ErScaleFactorData {
             }
             (false, None) => {}
         }
-
-        let len_rvlc_sf = rvlc_part.bit_position();
-        let field_bits = length_of_rvlc_sf_bits(window_sequence);
-        if len_rvlc_sf >= (1u64 << field_bits) {
-            return Err(Error::RvlcScaleFactorDataInvalid);
-        }
-        writer.write_u32(len_rvlc_sf as u32, field_bits);
-        append_bits(writer, len_rvlc_sf, &rvlc_part.finish());
+        let rvlc_len = rvlc_part.bit_position();
 
         // ---- Escape part.
         let any_escape = !escapes.is_empty() || is_last_escape.is_some();
-        writer.write_u32(u32::from(any_escape), 1);
-        if any_escape {
+        let esc = if any_escape {
             let mut esc_part = BitWriter::new();
             for &mag in &escapes {
                 let (len, cw) = crate::rvlc::rvlc_esc_encode(mag)?;
@@ -1174,31 +1460,17 @@ impl ErScaleFactorData {
             if len_escapes >= (1u64 << LENGTH_OF_RVLC_ESCAPES_BITS) {
                 return Err(Error::RvlcScaleFactorDataInvalid);
             }
-            writer.write_u32(len_escapes as u32, LENGTH_OF_RVLC_ESCAPES_BITS);
-            append_bits(writer, len_escapes, &esc_part.finish());
-        }
-
-        // ---- PNS backward seed.
-        //
-        // Per Table 4.53 the terminal `dpcm_noise_last_position` is
-        // present only when a PNS band exists **and**
-        // `sf_escapes_present == 1` (the spec re-derives `noise_used`
-        // inside the escape loop, which only runs when escapes are
-        // present). So the seed must be `Some` exactly when
-        // `noise_used && any_escape`, and `None` otherwise — any other
-        // combination cannot be represented on the wire.
-        let expect_noise_seed = noise_used && any_escape;
-        match (expect_noise_seed, self.dpcm_noise_last_position) {
-            (true, Some(pcm)) => {
-                if u32::from(pcm) >= (1u32 << NOISE_PCM_BITS) {
-                    return Err(Error::RvlcScaleFactorDataInvalid);
-                }
-                writer.write_u32(u32::from(pcm), NOISE_PCM_BITS);
-            }
-            (false, None) => {}
-            _ => return Err(Error::RvlcScaleFactorDataInvalid),
-        }
-        Ok(())
+            Some((esc_part.finish(), len_escapes))
+        } else {
+            None
+        };
+        Ok(EncodedRvlc {
+            rvlc: rvlc_part.finish(),
+            rvlc_len,
+            noise_pcm,
+            esc,
+            noise_used,
+        })
     }
 }
 
