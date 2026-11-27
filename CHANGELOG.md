@@ -31,6 +31,13 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
   namespace (`mp4.*`, `mkv.*`, `avi.*`, …) is ignored, as the decoder
   ignores it; an unknown bare / `aac.` key or a malformed value is an
   error.
+- Registry encoder option `ps_phase` (`off` default, `auto`, `on`) for
+  HE-AAC v2: whether the IPD / OPD phase extension may be sent. The
+  registry leaves it out by default — on the same stream three decoders
+  (this crate's and two black boxes) agree within 1 LSB without it and
+  differ by 21 dB to parity with it (a baseline parametric stereo
+  decoder ignores the extension). `PsEncoderConfig::phase` keeps its
+  `Auto` default for the direct `HeAacEncoder` API.
 - The registry decoder delivers other sample formats on request
   (`sample_format` option: `s16` default, `s16p`, `s32`, `s32p`, `f32`,
   `f32p`, `f64`, `f64p`; `AacDecoder::set_output_format`). The float

@@ -136,6 +136,7 @@ while let Ok(packet) = enc.receive_packet() {
 | `sbr_signalling` | `backward_compatible` (default), `hierarchical`, `implicit` | the form of an HE-AAC stream's advertised ASC (§1.6.5) |
 | `tns`, `pns`, `intensity_stereo` | bool | tool switches (TNS on, the others off by default) |
 | `bandwidth` | Hz | coded bandwidth of the AAC LC encoder |
+| `ps_phase` | `off` (default), `auto`, `on` | HE-AAC v2: whether the IPD / OPD phase extension may be sent (decoders render it differently; without it they agree to the LSB) |
 
 A key in another component's namespace (`mp4.*`, `mkv.*`, `avi.*`, … —
 a pipeline forwards container track records) is ignored; an unknown

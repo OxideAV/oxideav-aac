@@ -122,6 +122,7 @@ struct EncoderOptions {
     pns: Option<bool>,
     intensity_stereo: Option<bool>,
     bandwidth: Option<f64>,
+    ps_phase: Option<crate::ps_encoder::Election>,
 }
 
 impl EncoderOptions {
@@ -178,6 +179,14 @@ impl EncoderOptions {
                         "backward_compatible" | "explicit" => SbrSignalling::BackwardCompatible,
                         "hierarchical" => SbrSignalling::Hierarchical,
                         "implicit" => SbrSignalling::Implicit,
+                        _ => return Err(bad()),
+                    });
+                }
+                "ps_phase" => {
+                    out.ps_phase = Some(match value {
+                        "auto" => crate::ps_encoder::Election::Auto,
+                        "on" => crate::ps_encoder::Election::On,
+                        "off" => crate::ps_encoder::Election::Off,
                         _ => return Err(bad()),
                     });
                 }
@@ -306,6 +315,7 @@ fn pcm_input(params: &CodecParameters, channels: u16) -> Result<PcmInput> {
 /// | `pns` | bool (default `false`) | §4.6.13 perceptual noise substitution |
 /// | `intensity_stereo` | bool (default `false`) | §4.6.8.2 intensity stereo |
 /// | `bandwidth` | Hz | coded bandwidth of the AAC LC encoder (default from the bitrate) |
+/// | `ps_phase` | `off` (default), `auto`, `on` | HE-AAC v2: whether the IPD / OPD phase parameters (`ps_extension()`) may be sent — `auto` elects them per header from the signal. Off by default: decoders render them differently (a baseline parametric stereo decoder ignores them), so a stream without them is the one every decoder plays alike |
 ///
 /// Anything unsupported surfaces as [`Error::Unsupported`] /
 /// [`Error::invalid`] at construction time, per the registry's
@@ -387,9 +397,9 @@ pub fn make_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
         }
         _ => {}
     }
-    if options.sbr_signalling.is_some() {
+    if options.sbr_signalling.is_some() || options.ps_phase.is_some() {
         return Err(Error::invalid(
-            "oxideav-aac encoder: sbr_signalling applies to the HE-AAC profiles",
+            "oxideav-aac encoder: sbr_signalling / ps_phase apply to the HE-AAC profiles",
         ));
     }
     let sample_rate = params.sample_rate.unwrap_or(44_100);
@@ -612,8 +622,17 @@ fn build_he(
         .bit_rate
         .map(|b| b.min(u64::from(u32::MAX)) as u32)
         .unwrap_or(default_rate);
+    if !ps && options.ps_phase.is_some() {
+        return Err(Error::invalid(
+            "oxideav-aac HE-AAC encoder: ps_phase applies to the HE-AAC v2 profile",
+        ));
+    }
     let config = if ps {
-        HeAacConfig::new_v2(sample_rate, bitrate)
+        let config = HeAacConfig::new_v2(sample_rate, bitrate);
+        // The IPD / OPD phase parameters (the `ps_extension()` of
+        // Annex 8.A) are left out unless asked for: see `make_encoder`.
+        let phase = options.ps_phase.unwrap_or(crate::ps_encoder::Election::Off);
+        config.with_ps(config.ps.with_phase(phase))
     } else {
         HeAacConfig::new(sample_rate, channels as u8, bitrate)
     };

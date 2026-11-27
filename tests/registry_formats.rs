@@ -1084,3 +1084,38 @@ fn he_aac_at_high_rates_writes_decodable_streams() {
         assert!(snr > 15.0, "{rate} {ch} {bitrate}: {snr:.1} dB");
     }
 }
+
+/// HE-AAC v2 through the registry leaves the IPD / OPD phase extension
+/// out unless `ps_phase` asks for it (decoders render it differently;
+/// a stream without it is the one they all play alike).
+#[test]
+fn ps_phase_extension_is_opt_in() {
+    let x = signal(48_000, 2, 12 * 2048);
+    let run = |phase: Option<&str>| {
+        let mut p = params(48_000, 2, Some(SampleFormat::F32));
+        p.options = p.options.set("profile", "he_v2");
+        if let Some(v) = phase {
+            p.options = p.options.set("ps_phase", v);
+        }
+        let pkts = encode(make_encoder(&p).unwrap(), SampleFormat::F32, 2, &x);
+        pkts.iter()
+            .flat_map(|p| p.data.to_vec())
+            .collect::<Vec<u8>>()
+    };
+    let default = run(None);
+    assert_eq!(default, run(Some("off")));
+    assert_ne!(default, run(Some("on")));
+    // The option belongs to the v2 profile, and takes three values.
+    let mut p = params(48_000, 2, None);
+    p.options = p.options.set("ps_phase", "on");
+    assert!(make_encoder(&p).is_err());
+    p.options = p.options.set("profile", "he");
+    assert!(make_encoder(&p).is_err());
+    p.options = p
+        .options
+        .set("profile", "he_v2")
+        .set("ps_phase", "sometimes");
+    assert!(make_encoder(&p).is_err());
+    p.options = p.options.set("ps_phase", "auto");
+    assert!(make_encoder(&p).is_ok());
+}
