@@ -342,6 +342,13 @@ impl StreamDecoder {
         self.program_config = Some(pce);
     }
 
+    /// The `program_config_element()` in force: the one installed by
+    /// [`Self::set_program_config`], or the last one a block carried.
+    #[must_use]
+    pub fn program_config(&self) -> Option<&Pce> {
+        self.program_config.as_ref()
+    }
+
     /// Select the §4.6.18.4.3 downsampled SBR output mode: every SBR
     /// back-end runs the 32-channel synthesis bank, so an SBR-active
     /// stream is emitted at the *core* sampling rate (1024 samples per
@@ -409,10 +416,10 @@ impl StreamDecoder {
 
     /// Decode as if a sine-shaped block preceded the stream's first
     /// (off by default). §4.6.11.3.2 gives the first block's left
-    /// window half its own `window_shape`; Apple's and FFmpeg's
-    /// decoders (black box) give it the sine window's, so a stream
-    /// whose first block is KBD-shaped differs from them in its first
-    /// frame. Applies to channel and coupling elements decoded from
+    /// window half its own `window_shape`; two independent black-box
+    /// decoders give it the sine window's, so a stream whose first
+    /// block is KBD-shaped differs from them in its first frame (the
+    /// encoder's priming, unless the signal starts at once). Applies to channel and coupling elements decoded from
     /// then on; select before decoding.
     pub fn set_sine_before_first_block(&mut self, enabled: bool) {
         self.element_options.sine_before_first_block = enabled;
@@ -421,8 +428,8 @@ impl StreamDecoder {
     /// Draw each channel's PNS noise from its own generator started
     /// from the common seed (off by default): the two channels of a
     /// pair then carry identical noise in bands that are noise in both,
-    /// until their noise histories diverge — the structure Apple's
-    /// decoder renders. The default keeps one generator per channel
+    /// until their noise histories diverge — the structure a black-box
+    /// decoder was observed to render. The default keeps one generator per channel
     /// pair, so bands coded as independent noise decode decorrelated
     /// (the §4.6.13.3 default process). Applies to every channel
     /// element, including those already decoding.

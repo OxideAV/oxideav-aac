@@ -192,7 +192,10 @@ impl EncoderOptions {
                     out.bandwidth = Some(hz);
                 }
                 // Decoder-side keys of this codec.
-                "sbr_downsampled" | "sbr_low_power" | "sample_format" => {}
+                "sbr_downsampled"
+                | "sbr_low_power"
+                | "sample_format"
+                | "sine_before_first_block" => {}
                 _ => {
                     return Err(Error::invalid(format!(
                         "oxideav-aac encoder: unknown option {key:?}"

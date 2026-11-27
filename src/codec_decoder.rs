@@ -128,9 +128,11 @@ pub const WAVE_FORMAT_MPEG_ADTS_AAC: u16 = 0x1601;
 /// advertised output description; the real per-frame sample rate and
 /// channel count come from the configuration actually decoded.
 ///
-/// Options (`params.options`): `sbr_downsampled`, `sbr_low_power`
-/// (booleans, see [`AacDecoder::set_sbr_downsampled`] /
-/// [`AacDecoder::set_sbr_low_power`]) and `sample_format` — `s16`
+/// Options (`params.options`): `sbr_downsampled`, `sbr_low_power`,
+/// `sine_before_first_block` (booleans, see
+/// [`AacDecoder::set_sbr_downsampled`] /
+/// [`AacDecoder::set_sbr_low_power`] /
+/// [`AacDecoder::set_sine_before_first_block`]) and `sample_format` — `s16`
 /// (default), `s16p`, `s32`, `s32p`, `f32`, `f32p`, `f64` or `f64p`
 /// (see [`AacDecoder::set_output_format`]). Other keys are ignored.
 pub fn make_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
@@ -200,6 +202,12 @@ pub fn make_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
     // rejected in this mode).
     if let Some(v) = params.options.get("sbr_low_power") {
         dec.set_sbr_low_power(matches!(v, "true" | "1"));
+    }
+    // `{"sine_before_first_block": "true"}`: the first block's left
+    // window half takes the sine shape instead of the block's own
+    // (see [`AacDecoder::set_sine_before_first_block`]).
+    if let Some(v) = params.options.get("sine_before_first_block") {
+        dec.set_sine_before_first_block(matches!(v, "true" | "1"));
     }
     Ok(Box::new(dec))
 }
@@ -288,7 +296,20 @@ pub struct AacDecoder {
     /// The sample layout of the delivered frames
     /// ([`Self::set_output_format`]).
     format: SampleFormat,
+    /// [`Self::set_sine_before_first_block`], kept for
+    /// [`Decoder::reset`].
+    sine_before_first_block: bool,
+    /// MPEG-4 ADTS frames of a `channel_configuration == 0` stream
+    /// received before its first `program_config_element()`, with
+    /// their timestamps: nothing is output for them until the element
+    /// says which speaker each channel feeds.
+    held_adts: VecDeque<(Vec<u8>, Option<i64>)>,
 }
+
+/// Most ADTS frames held while waiting for the first
+/// `program_config_element()` of a `channel_configuration == 0`
+/// stream; older ones are dropped beyond it.
+const HELD_ADTS_FRAMES_MAX: usize = 256;
 
 /// The carrier syntax an [`AacDecoder`] auto-detects on its first packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,7 +357,34 @@ impl AacDecoder {
             sbr_downsampled: false,
             sbr_low_power: false,
             format: SampleFormat::S16,
+            sine_before_first_block: false,
+            held_adts: VecDeque::new(),
         }
+    }
+
+    /// A stream decoder with this decoder's settings and no state.
+    fn fresh_stream(&self) -> StreamDecoder {
+        let mut stream = StreamDecoder::new();
+        stream.set_sbr_downsampled(self.sbr_downsampled);
+        stream.set_sbr_low_power(self.sbr_low_power);
+        stream.set_float_pcm_capture(
+            self.format != SampleFormat::S16 && self.format != SampleFormat::S16P,
+        );
+        stream.set_sine_before_first_block(self.sine_before_first_block);
+        stream
+    }
+
+    /// Decode as if a sine-shaped block preceded the stream's first
+    /// (off by default; ADTS and bare-access-unit carriage).
+    /// §4.6.11.3.2 gives the first block's left window half the
+    /// block's own `window_shape`; decoders that give it the sine
+    /// shape produce a different first frame from a stream whose first
+    /// block is KBD-shaped, and this selects their result. Select
+    /// before the first packet; also the `sine_before_first_block`
+    /// codec option ([`make_decoder`]).
+    pub fn set_sine_before_first_block(&mut self, enabled: bool) {
+        self.sine_before_first_block = enabled;
+        self.stream.set_sine_before_first_block(enabled);
     }
 
     /// Select the sample layout of the delivered [`AudioFrame`]s
@@ -560,12 +608,48 @@ impl AacDecoder {
             // decode_adts_frame re-parses the header and verifies the
             // §8.1.1 error_check() CRC layer when protection is
             // present (payload_offset only bounds the frame here).
-            let decoded = self
-                .stream
-                .decode_adts_frame(&data[pos..pos + frame_len])
-                .map_err(|e| Error::other(format!("oxideav-aac: decode_adts_frame: {e}")))?;
-            produced_any |= self.queue_decoded(&decoded, pts, true);
+            let frame = &data[pos..pos + frame_len];
             pos += frame_len;
+            let decode = |stream: &mut StreamDecoder, frame: &[u8]| {
+                stream
+                    .decode_adts_frame(frame)
+                    .map_err(|e| Error::other(format!("oxideav-aac: decode_adts_frame: {e}")))
+            };
+            let decoded = decode(&mut self.stream, frame)?;
+            // `channel_configuration == 0`: the speakers are described
+            // by a program_config_element(), which need not be in
+            // every frame — and "an MPEG-4 ADTS decoder should not
+            // generate any output until it received" one (ISO/IEC
+            // 14496-3 §1.A.3.2.1). Frames ahead of it are held, then
+            // decoded again from the start under the element so they
+            // come out in the same channel order as the rest. (An
+            // MPEG-2 ADTS stream may rely on the implicit mapping and
+            // is passed through.)
+            if header.channel_configuration == 0 && !header.mpeg_version_mpeg2 {
+                if self.stream.program_config().is_none() {
+                    if self.held_adts.len() == HELD_ADTS_FRAMES_MAX {
+                        self.held_adts.pop_front();
+                    }
+                    self.held_adts.push_back((frame.to_vec(), pts));
+                    produced_any = true;
+                    continue;
+                }
+                if !self.held_adts.is_empty() {
+                    let pce = self.stream.program_config().cloned();
+                    self.stream = self.fresh_stream();
+                    if let Some(pce) = pce {
+                        self.stream.set_program_config(pce);
+                    }
+                    for (held, held_pts) in std::mem::take(&mut self.held_adts) {
+                        let early = decode(&mut self.stream, &held)?;
+                        self.queue_decoded(&early, held_pts, true);
+                    }
+                    let decoded = decode(&mut self.stream, frame)?;
+                    produced_any |= self.queue_decoded(&decoded, pts, true);
+                    continue;
+                }
+            }
+            produced_any |= self.queue_decoded(&decoded, pts, true);
         }
 
         if !produced_any && pos == 0 {
@@ -684,7 +768,13 @@ impl AacDecoder {
         for decoded in &decoded_frames {
             produced_any |= self.queue_decoded(decoded, pts, false);
         }
-        if !produced_any && decoded_frames.is_empty() {
+        // No frame at all: either the packet held no sync frame, or
+        // the stream was joined before its first StreamMuxConfig() and
+        // these frames cannot be interpreted yet (skipped, no error).
+        if !produced_any
+            && decoded_frames.is_empty()
+            && detect_transport(data) != Some(Transport::Loas)
+        {
             return Err(Error::other(
                 "oxideav-aac: packet held no complete LOAS sync frame",
             ));
@@ -762,15 +852,11 @@ impl Decoder for AacDecoder {
         // Drop every per-element overlap / LTP / predictor slot (for both
         // carriers) so the next send_packet decodes from a clean state,
         // and re-arm transport auto-detection.
-        self.stream = StreamDecoder::new();
+        self.stream = self.fresh_stream();
         self.loas = LoasDecoder::new();
-        self.stream.set_sbr_downsampled(self.sbr_downsampled);
         self.loas.set_sbr_downsampled(self.sbr_downsampled);
-        self.stream.set_sbr_low_power(self.sbr_low_power);
         self.loas.set_sbr_low_power(self.sbr_low_power);
-        self.stream.set_float_pcm_capture(
-            self.format != SampleFormat::S16 && self.format != SampleFormat::S16P,
-        );
+        self.held_adts.clear();
         self.transport = None;
         self.scalable = None;
         self.pending.clear();

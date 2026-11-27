@@ -631,8 +631,8 @@ impl Filterbank {
 
     /// Treat the stream as if a sine-shaped block preceded the first
     /// (off by default). §4.6.11.3.2 gives the first block's left half
-    /// its own `window_shape`; Apple's and FFmpeg's decoders (black
-    /// box) give it the sine window's, which differs on a stream whose
+    /// its own `window_shape`; two independent black-box decoders
+    /// give it the sine window's, which differs on a stream whose
     /// first block is KBD-shaped. Only the first block is affected;
     /// set before it.
     pub fn set_sine_before_first_block(&mut self, enabled: bool) {

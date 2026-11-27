@@ -673,8 +673,8 @@ impl ElementDecoder {
     /// Draw each channel's PNS noise from its own generator, both
     /// started from the same seed (off by default). Bands that are
     /// noise in both channels of a pair then carry identical noise
-    /// until the channels' noise histories diverge, as Apple's decoder
-    /// renders them. The default keeps one generator for both channels,
+    /// until the channels' noise histories diverge, the way a black-box
+    /// decoder was observed to render them. The default keeps one generator for both channels,
     /// so independent noise bands decode decorrelated (the §4.6.13.3
     /// default process).
     pub fn set_shared_pns_seed(&mut self, shared: bool) {

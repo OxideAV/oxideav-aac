@@ -687,8 +687,29 @@ impl<'a> AudioSyncStream<'a> {
         }
     }
 
+    /// A walker that starts with `config` as the multiplex
+    /// configuration already in force — the continuation of a stream
+    /// whose earlier part was walked separately (packets of one LOAS
+    /// stream), so a first frame with `useSameStreamMux == 1` inherits
+    /// it.
+    pub fn with_config(data: &'a [u8], config: Option<StreamMuxConfig>) -> Self {
+        AudioSyncStream {
+            data,
+            pos: 0,
+            prev_config: config,
+        }
+    }
+
+    /// The multiplex configuration in force after the frames walked so
+    /// far.
+    pub fn into_config(self) -> Option<StreamMuxConfig> {
+        self.prev_config
+    }
+
     /// Decode the next `AudioSyncStream()` sync frame, advancing past
-    /// it. Returns `Ok(None)` at end of stream (no further syncword).
+    /// it (also when its `AudioMuxElement()` fails to parse, so the
+    /// walk can go on behind a bad frame). Returns `Ok(None)` at end
+    /// of stream (no further syncword).
     ///
     /// On a successful decode the frame's [`StreamMuxConfig`] is
     /// retained so a subsequent frame carrying `useSameStreamMux` can
@@ -716,6 +737,7 @@ impl<'a> AudioSyncStream<'a> {
         }
         let element_bytes = &self.data[element_byte_start..element_byte_end];
         let mut elem_reader = BitReader::new(element_bytes);
+        self.pos = element_byte_end;
         let element = AudioMuxElement::parse(
             &mut elem_reader,
             element_bytes,
@@ -724,7 +746,6 @@ impl<'a> AudioSyncStream<'a> {
         )?;
 
         self.prev_config = Some(element.config.clone());
-        self.pos = element_byte_end;
 
         Ok(Some(LoasFrame {
             audio_mux_length_bytes,
@@ -1100,7 +1121,19 @@ pub struct LoasDecoder {
     /// Caller-forced §4.6.18.8 low-power SBR mode (see
     /// [`Self::set_sbr_low_power`]).
     sbr_low_power: bool,
+    /// The `StreamMuxConfig()` in force at the end of the last
+    /// [`Self::decode_all`] call: a stream fed in pieces keeps its
+    /// configuration across them.
+    mux_config: Option<StreamMuxConfig>,
+    /// Sync frames received before the first `StreamMuxConfig()`, held
+    /// (up to [`HELD_FRAMES_MAX`] bytes) until it arrives.
+    held: Vec<u8>,
 }
+
+/// Bytes of configuration-less leading frames a [`LoasDecoder`] keeps
+/// while waiting for the first `StreamMuxConfig()`; older frames are
+/// dropped beyond it.
+const HELD_FRAMES_MAX: usize = 1 << 20;
 
 impl LoasDecoder {
     /// A fresh LOAS decoder with no per-stream state.
@@ -1136,10 +1169,67 @@ impl LoasDecoder {
     /// order [`AudioMuxElement::payloads`] presents them. A frame that
     /// yields no channel element (fill-only) still contributes its
     /// (empty) [`DecodedFrame`].
+    ///
+    /// The multiplex configuration persists across calls, so a stream
+    /// may be fed one sync frame (or any whole number of them) at a
+    /// time. Frames received before the first `StreamMuxConfig()` — a
+    /// stream whose configuration is only repeated every so many
+    /// frames, each of the others saying `useSameStreamMux == 1` — are
+    /// held and decoded, in order, under the first configuration that
+    /// arrives: `useSameStreamMux` declares them to be of the same
+    /// multiplex, and a writer that starts its repetition period with
+    /// the data frames produces exactly this.
     pub fn decode_all(&mut self, data: &[u8]) -> Result<Vec<DecodedFrame>> {
         let mut out = Vec::new();
-        let mut walker = AudioSyncStream::new(data);
-        while let Some(frame) = walker.next_frame()? {
+        let mut walker = AudioSyncStream::with_config(data, self.mux_config.take());
+        let result = self.decode_walk(&mut walker, &mut out);
+        self.mux_config = walker.into_config();
+        result.map(|()| out)
+    }
+
+    fn decode_walk(
+        &mut self,
+        walker: &mut AudioSyncStream<'_>,
+        out: &mut Vec<DecodedFrame>,
+    ) -> Result<()> {
+        loop {
+            let start = walker.pos;
+            let frame = match walker.next_frame() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(Error::LatmNoPreviousMuxConfig) => {
+                    let bytes = &walker.data[start..walker.pos];
+                    if bytes.len() <= HELD_FRAMES_MAX {
+                        if self.held.len() + bytes.len() > HELD_FRAMES_MAX {
+                            self.held.clear();
+                        }
+                        self.held.extend_from_slice(bytes);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if !self.held.is_empty() {
+                // The first configuration: the frames held so far
+                // decode under it, ahead of this one.
+                let held = std::mem::take(&mut self.held);
+                let mut early =
+                    AudioSyncStream::with_config(&held, Some(frame.element.config.clone()));
+                while let Ok(Some(early_frame)) = early.next_frame() {
+                    self.decode_frame_payloads(&early_frame, out)?;
+                }
+            }
+            self.decode_frame_payloads(&frame, out)?;
+        }
+        Ok(())
+    }
+
+    fn decode_frame_payloads(
+        &mut self,
+        frame: &LoasFrame,
+        out: &mut Vec<DecodedFrame>,
+    ) -> Result<()> {
+        {
             for payload in &frame.element.payloads {
                 // A scalable (AOT 6 / 20) layer joins its program's
                 // pending stack; the stack decodes as one combined
@@ -1159,7 +1249,7 @@ impl LoasDecoder {
                 out.push(decoded);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Feed one scalable-program layer payload; returns the combined
@@ -1379,6 +1469,26 @@ pub fn decode_access_unit(
             .extension_body
             .as_ref()
             .and_then(|ext| ext.resilience)
+            .unwrap_or_default();
+        return dec.decode_er_raw_data_block(
+            asc.aot,
+            asc.sampling_frequency_index,
+            asc.sample_rate,
+            asc.channel_configuration,
+            resilience,
+            au,
+        );
+    }
+    // ER AAC ELD (AOT 39): the Table 4.75 er_raw_data_block_eld()
+    // through the §4.6.20 low-delay filterbank, under the resilience
+    // flags of the ELDSpecificConfig(). The low-delay SBR block
+    // (`ldSbrPresentFlag`) follows the channel elements and is not
+    // decoded: such a stream comes out as its core, at the core rate.
+    if asc.aot == crate::asc::ELD_AOT {
+        let resilience = asc
+            .eld
+            .as_ref()
+            .map(|eld| eld.resilience)
             .unwrap_or_default();
         return dec.decode_er_raw_data_block(
             asc.aot,
