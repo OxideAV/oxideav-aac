@@ -86,6 +86,76 @@ ISO-copyright bitstreams are never committed). Measured state:
   prefix (upsampling-only state) and the whole-payload coverage
   region (`bs_fill_bits` included).
 
+### Interoperability, measured (live black-box matrix)
+
+Method: `examples/aac_tool.rs` generates deterministic signals (music-,
+speech-like, transients, sweeps, full-scale noise, silence, 1 to
+882 000 samples), encodes and decodes through the registry, and aligns
+PCM for comparison; the streams of other tools and their decodes come
+from `ffmpeg` (its native AAC encoder / decoder and the platform
+encoder behind `aac_at`), `fdkaac` and `afconvert`, run as black boxes.
+A decode is *exact* when it is within 1 LSB RMS of a black-box decode
+of the same stream (AAC decoders are conformant within a tolerance, not
+bit-identical); a stream with noise substitution or SBR noise, where
+two black boxes differ from each other, passes when this crate differs
+from one of them by no more than they differ from each other, at the
+same output energy.
+
+**Streams of other encoders → this decoder** — 891 streams (17 more
+that an encoder refused to write): AAC LC 544, HE-AAC 138, HE-AAC v2
+58, ER AAC LD 74, ER AAC ELD 77; 8–96 kHz; 1–8 channels, with and
+without `program_config_element()`; 8 kbit/s to 320 kbit/s, CBR and
+VBR; ADTS (605, with and without CRC), LOAS / LATM (162) and bare
+access units from MP4 (124).
+
+| | before this round | now |
+|---|---|---|
+| decode without error, exact or within the black boxes' own spread | 650 / 891 | 860 / 891 |
+| … of which exact (≤ 1 LSB RMS) | 506 | 674 |
+| with `sine_before_first_block` (see *Not yet supported*) | — | 888 / 891 |
+
+What failed before: every LOAS stream fed one sync frame per packet,
+and those whose first frames precede the first `StreamMuxConfig()`
+(all 162); ER AAC ELD configured by an `AudioSpecificConfig` (all 77, MP4 and LOAS); 7.1
+`program_config_element()` streams whose first frames precede the
+element (channel order). The 3 that still fail are ELD with low-delay
+SBR; the 28 that need the option are streams whose signal starts in
+the first frame (the first block's window rule). Every ADTS stream was
+also decoded as bare access units with a synthesised
+`AudioSpecificConfig` (identical PCM) and through the `f32` output
+(within 0.5 LSB of the 16-bit one).
+
+**This encoder → other decoders** — 799 streams: AAC LC 395 (every
+Table 1.19 layout and seven `program_config_element()` layouts, 8–96
+kHz, 16–160 kbit/s per channel, each tool switch, each input sample
+format), 960-line AAC LC 54, HE-AAC 229, HE-AAC v2 121; as ADTS, as
+LOAS, and as bare access units with the advertised
+`AudioSpecificConfig` in a minimal MP4 (backward-compatible,
+hierarchical and implicit SBR signalling).
+
+| | first run | now |
+|---|---|---|
+| accepted by the black-box decoders without error or warning, right profile / rate / channels, decode matching this crate's | 533 / 799 | 799 / 799 |
+| … of which every black-box decode within 1 LSB RMS of this crate's | — | 736 |
+
+What failed on the first run: frames larger than the 6144-bit-per-channel
+decoder input buffer at 8 and 11.025 kHz (one black box refused them);
+HE-AAC at 64 kHz and above with a high rate per channel (a crossover the
+band tables cannot carry); HE-AAC v2 with the IPD / OPD phase extension
+(three decoders, three stereo images — now opt-in, `ps_phase`); the rest
+were harness matters. The 63 non-exact streams are the ones with noise
+substitution switched on, and HE-AAC at 64–96 kHz output where one
+black box differs from the other (this crate matches the other to the
+LSB). One black box does not decode 960-line frames, the 2.1 / 4.1
+speaker sets, or SBR that an MP4 `AudioSpecificConfig` does not
+declare; those streams are checked against the other alone.
+
+Not covered by the matrix: ER AAC LD / ELD *encoding* (the
+`StreamEncoder::new_ld` / `new_eld` paths, checked by
+`tests/er_ld_black_box.rs` / `tests/eld_black_box.rs`), AAC Main / LTP /
+SSR / scalable / BSAC decode (no tool here writes them; staged fixtures
+and the ISO/IEC 14496-26 corpus cover them), error protection.
+
 ### Through the registry: sample formats, options, carriage
 
 `register()` installs the decoder and the encoders under id `"aac"`;

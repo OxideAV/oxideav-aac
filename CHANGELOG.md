@@ -64,15 +64,16 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Speed, output unchanged (`cargo bench --bench codec` prints stream
-  and PCM hashes; 10 s of a music-like signal, one core): AAC LC decode
-  2.0–2.5× (stereo 192 → 389× real time, 5.1 58 → 134×), HE-AAC decode
-  1.9× (stereo 109 → 202×, v2 122 → 214×), AAC LC encode 2.2× (stereo
-  34 → 76×, 5.1 13.5 → 30×), HE-AAC encode 1.9× (stereo 49 → 92×). The
-  spectrum Huffman books decode through lookup tables instead of a
-  bit-by-bit search of every row; the SBR QMF modulation sums run as
-  side-by-side accumulators; the encoder's section search takes run
-  costs from running totals and prices a band only under books that
-  can carry it.
+  and PCM hashes; 10 s of a music-like signal, one core, before → after
+  measured back to back, × real time): AAC LC decode 2.3–2.6× (stereo
+  151 → 347, 5.1 47 → 121), HE-AAC decode 1.9× (stereo 94 → 177), HE-AAC
+  v2 decode 1.65× (109 → 179), AAC LC encode 2.2× (stereo 31 → 70, 5.1
+  12 → 26), HE-AAC encode 1.8–2.0× (stereo 44 → 79), HE-AAC v2 encode
+  1.8× (42 → 76). The spectrum Huffman books decode through lookup
+  tables instead of a bit-by-bit search of every row; the SBR QMF
+  modulation sums run as side-by-side accumulators; the encoder's
+  section search takes run costs from running totals and prices a band
+  only under books that can carry it.
 
 ### Fixed
 
