@@ -2720,8 +2720,12 @@ fn band_bits(cb: u8, coeffs: &[i32]) -> Option<u32> {
         return None;
     }
     let mut bits = 0u32;
+    let fast = crate::spectral_fast::book(cb).filter(|b| b.dim == dim);
     for tuple in coeffs.chunks_exact(dim) {
-        bits += crate::spectral_data::tuple_bits(cb, dim, tuple).ok()?;
+        bits += match fast.and_then(|b| b.bits(tuple)) {
+            Some(n) => n,
+            None => crate::spectral_data::tuple_bits(cb, dim, tuple).ok()?,
+        };
     }
     Some(bits)
 }
@@ -2794,13 +2798,35 @@ fn optimize_group_sections(
             let mut row = [None; 11];
             if class[b] == BandClass::Spectral {
                 let (s, e) = ranges[b];
+                // A book whose largest absolute value (Table 4.95) is
+                // below the band's peak cannot carry it: no need to
+                // price the band under it.
+                const LAV: [u32; 11] = [1, 1, 2, 2, 4, 4, 7, 7, 12, 12, u32::MAX];
+                let peak = x_quant[s..e]
+                    .iter()
+                    .map(|v| v.unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
                 for (i, &cb) in books.iter().enumerate() {
-                    row[i] = band_bits(cb, &x_quant[s..e]);
+                    if peak <= LAV[i] {
+                        row[i] = band_bits(cb, &x_quant[s..e]);
+                    }
                 }
             }
             row
         })
         .collect();
+
+    // Running totals per book over the bands, and how many bands so
+    // far the book cannot carry: any run's cost is then a difference.
+    let mut total = vec![[0u64; 11]; n + 1];
+    let mut uncodable = vec![[0u32; 11]; n + 1];
+    for b in 0..n {
+        for i in 0..11 {
+            total[b + 1][i] = total[b][i] + u64::from(cost[b][i].unwrap_or(0));
+            uncodable[b + 1][i] = uncodable[b][i] + u32::from(cost[b][i].is_none());
+        }
+    }
 
     // dp[b] = (bits, cut, book) for the cheapest sectioning of bands
     // 0..b, where `cut` is the start of the final section and `book`
@@ -2826,17 +2852,8 @@ fn optimize_group_sections(
                 BandClass::Spectral => {
                     let mut best: Option<(u8, u64)> = None;
                     for (i, &cb) in books.iter().enumerate() {
-                        let mut sum = 0u64;
-                        let mut ok = true;
-                        for c in cost[a..b].iter() {
-                            match c[i] {
-                                Some(bits) => sum += u64::from(bits),
-                                None => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
+                        let ok = uncodable[b][i] == uncodable[a][i];
+                        let sum = total[b][i] - total[a][i];
                         if ok && best.map(|(_, s)| sum < s).unwrap_or(true) {
                             best = Some((cb, sum));
                         }
