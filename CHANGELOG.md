@@ -42,6 +42,12 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
   one, and delivers the channels in that layout's order.
   `StreamDecoder::speaker_positions`, `channel_map::output_positions`
   and `channel_map::named_layout` expose the mapping.
+- Registry decoder option `sine_before_first_block`
+  (`AacDecoder::set_sine_before_first_block`): the opt-in first-block
+  window rule of `StreamDecoder` is reachable through the registry.
+- `examples/aac_tool.rs`: a command-line harness (signal generator,
+  decode, encode, aligned PCM compare) for interoperability
+  measurements against other tools.
 - `StreamEncoder::priming_samples` / `HeAacEncoder::priming_samples`:
   the encoder delay in samples (one frame for AAC LC; 3042 for HE-AAC
   v1 and 3650 for v2, at the output rate) — what a muxer writes as the
@@ -63,6 +69,48 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
   the layout's order. (The decoder used to announce no layout at all,
   so a 4-channel `C L R Cs` stream was taken for quad downstream.)
 - Packets carry `dts` (equal to `pts`) as well as `pts` and `duration`.
+- A LOAS stream fed to the registry decoder one sync frame per packet
+  failed on every frame without a `StreamMuxConfig()` ("useSameStreamMux
+  == 1 but no previous StreamMuxConfig() has been decoded"): the
+  configuration was forgotten between packets. `LoasDecoder` keeps it
+  across `decode_all` calls (`AudioSyncStream::with_config` /
+  `into_config`).
+- LOAS frames that precede the stream's first `StreamMuxConfig()` (a
+  writer that starts its repetition period with the data frames: the
+  first nine frames of a black-box encoder's stream) are held and
+  decoded under the first configuration that arrives, instead of
+  failing the stream; `useSameStreamMux` declares them to be of the
+  same multiplex.
+- ER AAC ELD access units configured by an `AudioSpecificConfig` (MP4 /
+  LATM carriage through `latm::decode_access_unit`, the registry
+  decoder and `LoasDecoder`) were walked as a tagged
+  `raw_data_block()` and failed on every frame; they take the
+  Table 4.75 `er_raw_data_block_eld()` path now. Black-box ELD streams
+  of two encoders (MP4 and LOAS, 512 lines) decode within 0.02 LSB RMS
+  of a black-box decoder. A stream with low-delay SBR
+  (`ldSbrPresentFlag`) still decodes as its core only.
+- MPEG-4 ADTS with `channel_configuration == 0` whose
+  `program_config_element()` is not in the first frame: the registry
+  decoder emitted the leading frames in bitstream element order and
+  switched to the speaker order when the element arrived — a channel
+  swap a fraction of a second into a 7.1 stream. Those frames are now
+  held and come out in the final order once the element is known
+  ("an MPEG-4 ADTS decoder should not generate any output until it
+  received a program_config_element()", ISO/IEC 14496-3 §1.A.3.2.1).
+- ER channel streams with RVLC scalefactors
+  (`aacScalefactorDataResilienceFlag`) are read and written in
+  error-sensitivity-category order (ISO/IEC 14496-3 §4.5.2.4.1 /
+  §4.5.2.4.2): the `rvlc_cod_sf` / `rvlc_esc_sf` codewords are the
+  category-2 instance behind the stream's category-1 run (pulse data,
+  `tns_data_present`, `gain_control_data_present`, the HCR length
+  fields), and the 9-bit `dpcm_noise_nrg` start value stays with the
+  category-1 fields of `scale_factor_data()`. The block was read in
+  syntax order before. `ErScaleFactorData::parse_category_1`,
+  `ErScaleFactorHead::parse_codewords` and
+  `ErScaleFactorData::write_categories` are the split forms;
+  `IcsBody::parse_er` / `write_er` and the scalable `parse_scale` /
+  `write_scale` use them. No stream from outside this crate was
+  available to confirm the reading.
 
 - A fill element whose `extension_payload()` carries a reserved
   `extension_type` no longer fails the access unit (a 5.1 AAC-LC track
