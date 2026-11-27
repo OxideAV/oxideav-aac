@@ -6,7 +6,63 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- The registry encoders (`make_encoder`, `make_he_aac_encoder`,
+  `make_he_aac_v2_encoder`: AAC LC at 1024 and 960 lines, HE-AAC v1 and
+  v2, every channel layout) accept every `SampleFormat`:
+  `params.sample_format` names the layout of the frames, interleaved
+  (`U8`, `S8`, `S16`, `S24`, `S32`, `F32`, `F64`) or planar with one
+  plane per channel (`U8P`, `S16P`, `S32P`, `F32P`, `F64P`). Float and
+  24- / 32-bit samples reach the analysis filterbank at their own
+  resolution — nothing is rounded to 16 bits on the way (a tone 10 dB
+  below one 16-bit step, digital silence as S16, codes at over 20 dB
+  SNR as `F32`). A NaN sample is coded as silence and values beyond
+  full scale (infinities included) clip to it. Unset still means
+  interleaved `S16`, and the same 16-bit samples produce the same bytes
+  whatever format carries them (#38).
+- Registry encoder options (bare or `aac.`-prefixed): `profile` (`lc`,
+  `he`, `he_v2`), `frame_length` (`1024`, `960`), `transport` (`adts`,
+  `raw` — bare access units configured by `output_params().extradata`,
+  the MP4 / Matroska carriage), `sbr_signalling`
+  (`backward_compatible`, `hierarchical`, `implicit` — the form of the
+  advertised `AudioSpecificConfig` of an HE-AAC stream), `tns`, `pns`,
+  `intensity_stereo`, `bandwidth`. A key in another component's
+  namespace (`mp4.*`, `mkv.*`, `avi.*`, …) is ignored, as the decoder
+  ignores it; an unknown bare / `aac.` key or a malformed value is an
+  error.
+- The registry decoder delivers other sample formats on request
+  (`sample_format` option: `s16` default, `s16p`, `s32`, `s32p`, `f32`,
+  `f32p`, `f64`, `f64p`; `AacDecoder::set_output_format`). The float
+  formats carry the synthesis filterbank's output before the 16-bit
+  rounding and without clipping.
+- The registry decoder announces the stream's speaker layout
+  (`output_params().channel_layout`) whenever the Table 1.19
+  configuration or the `program_config_element()` describes a named
+  one, and delivers the channels in that layout's order.
+  `StreamDecoder::speaker_positions`, `channel_map::output_positions`
+  and `channel_map::named_layout` expose the mapping.
+- `StreamEncoder::priming_samples` / `HeAacEncoder::priming_samples`:
+  the encoder delay in samples (one frame for AAC LC; 3042 for HE-AAC
+  v1 and 3650 for v2, at the output rate) — what a muxer writes as the
+  gapless priming. `HeAacEncoder::set_tns` / `set_pns` /
+  `set_intensity_stereo` reach the core encoder's tool switches.
+
 ### Fixed
+
+- The registry HE-AAC encoders stopped one frame short: `flush` emitted
+  a single trailing frame, 2048 samples, against an encoder delay of
+  3042 (v1) / 3650 (v2), so up to the last 1602 samples of the input
+  never reached the decoder. `flush` now emits as many trailing frames
+  as it takes for the decoded stream to reach the last input sample.
+- With a named `channel_layout` whose speaker order differs from this
+  crate's canonical interleave (`Surround41`, `Surround70`,
+  `Surround71`), the registry encoder read the frames in the canonical
+  order instead of the layout's: the back-centre and LFE of 4.1, and
+  the side and back pairs of 7.0 / 7.1, were exchanged. It now reads
+  the layout's order. (The decoder used to announce no layout at all,
+  so a 4-channel `C L R Cs` stream was taken for quad downstream.)
+- Packets carry `dts` (equal to `pts`) as well as `pts` and `duration`.
 
 - A fill element whose `extension_payload()` carries a reserved
   `extension_type` no longer fails the access unit (a 5.1 AAC-LC track

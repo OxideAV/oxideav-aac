@@ -1,44 +1,59 @@
-//! `oxideav_core::Encoder` wiring for the AAC-LC encoder.
+//! `oxideav_core::Encoder` wiring for the AAC LC and HE-AAC encoders.
 //!
-//! Adapts [`crate::encoder::StreamEncoder`] (PCM → ADTS, see the
-//! `encoder` module for the §4.5/§4.6 analysis chain) into the
+//! Adapts [`crate::encoder::StreamEncoder`] (see the `encoder` module
+//! for the §4.5/§4.6 analysis chain) and
+//! [`crate::he_aac_encoder::HeAacEncoder`] into the
 //! framework's frame-in / packet-out [`oxideav_core::Encoder`] trait so
 //! pipelines and muxers can drive AAC encoding via the registry.
 //!
 //! ## Trait-API adaptation
 //!
 //! * [`send_frame`](Encoder::send_frame) accepts [`Frame::Audio`]
-//!   frames carrying **interleaved little-endian `i16`**
-//!   (`SampleFormat::S16`, one data plane) at any per-frame sample
-//!   count. Samples buffer internally; every completed 1024-sample
-//!   hop becomes one ADTS frame.
+//!   frames in the `sample_format` the encoder was built with
+//!   (interleaved little-endian `i16` when unset), at any per-frame
+//!   sample count: every [`SampleFormat`] is taken, interleaved in one
+//!   plane or planar in one plane per channel. Integer formats are
+//!   scaled by their full-scale value and float formats are taken as
+//!   ±1.0, so 24- / 32-bit and float audio reach the §4.5/§4.6
+//!   analysis chain at their own resolution. Samples buffer
+//!   internally; every completed hop becomes one packet.
+//! * A named `channel_layout` fixes the order of the channels in each
+//!   frame ([`oxideav_core::ChannelLayout::positions`]); without one
+//!   the order is the canonical interleave of [`crate::channel_map`].
 //! * [`receive_packet`](Encoder::receive_packet) returns one
-//!   [`Packet`] per encoded ADTS frame ([`Error::NeedMore`] while the
-//!   buffer holds less than a hop). `pts` counts input samples
-//!   (time base `1/sample_rate`); the packet's `duration` is 1024.
-//!   Every AAC frame is independently decodable after the previous
-//!   frame's overlap, and each packet is flagged as a keyframe (the
-//!   ADTS stream is random-access at any frame boundary after a
-//!   1-frame warmup).
+//!   [`Packet`] per access unit ([`Error::NeedMore`] while the buffer
+//!   holds less than a hop): an ADTS frame, or with the `transport =
+//!   raw` option (and always for the 960-line family) a bare access
+//!   unit configured by `output_params().extradata`. `pts` / `dts`
+//!   count input samples (time base `1/sample_rate`); `duration` is
+//!   the hop — 1024 or 960 samples for AAC LC, 2048 output-rate
+//!   samples for HE-AAC. Every packet is flagged as a key frame (each
+//!   access unit decodes after the previous one's overlap).
 //! * [`flush`](Encoder::flush) zero-pads the pending partial hop (if
-//!   any) into a final content frame and appends the encoder's
-//!   overlap-flush frame; subsequent `receive_packet` calls drain
-//!   those then return [`Error::Eof`].
+//!   any) into a final content frame and appends as many trailing
+//!   frames as it takes for a decoder to reach the last input sample:
+//!   the decoded stream is the input delayed by the encoder's priming
+//!   ([`StreamEncoder::priming_samples`] — one frame for AAC LC;
+//!   [`HeAacEncoder::priming_samples`] — 3042 samples for HE-AAC v1,
+//!   3650 for v2), so samples `priming .. priming + n` of the decode
+//!   are the `n` samples that went in. Subsequent `receive_packet`
+//!   calls drain the queue, then return [`Error::Eof`].
 //!
 //! ## HE-AAC v1 / v2 profiles
 //!
-//! When `params.extradata` carries an `AudioSpecificConfig` that
-//! signals SBR (hierarchical `audioObjectType = 5`, or the
-//! backward-compatible `syncExtensionType 0x2b7` trailer), the
-//! factory builds the [`crate::he_aac_encoder::HeAacEncoder`]
-//! instead: `sample_rate` is then the SBR *output* rate (its half
-//! becomes the ADTS core rate), the hop is 2048 samples, and every
-//! packet is one implicit-SBR ADTS frame. An ASC that also signals
-//! parametric stereo (`audioObjectType = 29`, or the `0x548`
-//! `psPresentFlag` trailer) selects HE-AAC v2: a stereo input coded
-//! as one SCE plus `ps_data()`. [`make_he_aac_encoder`] and
-//! [`make_he_aac_v2_encoder`] select the profiles directly without
-//! an ASC.
+//! The `profile` option (`he`, `he_v2`) selects them, and so does a
+//! `params.extradata` `AudioSpecificConfig` that signals SBR
+//! (hierarchical `audioObjectType = 5`, or the backward-compatible
+//! `syncExtensionType 0x2b7` trailer): `sample_rate` is then the SBR
+//! *output* rate (its half becomes the core rate) and the hop is 2048
+//! samples. An ASC that also signals parametric stereo
+//! (`audioObjectType = 29`, or the `0x548` `psPresentFlag` trailer)
+//! selects HE-AAC v2: a stereo input coded as one SCE plus
+//! `ps_data()`. [`make_he_aac_encoder`] and
+//! [`make_he_aac_v2_encoder`] select the profiles directly. The
+//! advertised extradata declares SBR / PS explicitly
+//! (backward-compatible form by default; see the `sbr_signalling`
+//! option of [`make_encoder`]).
 //!
 //! ## Registration
 //!
@@ -64,6 +79,183 @@ use crate::swb_offset::FrameFamily;
 /// AAC-LC operating point.
 pub const DEFAULT_BITRATE_PER_CHANNEL: u32 = 64_000;
 
+/// Default HE-AAC target bitrate per channel (bits/second): 32 kbps —
+/// the operating point the SBR tool is built for.
+pub const DEFAULT_HE_BITRATE_PER_CHANNEL: u32 = 32_000;
+
+/// Default HE-AAC v2 total bitrate (bits/second): 32 kbps for the
+/// stereo pair — the mono core + SBR + PS operating point the
+/// parametric stereo tool is built for.
+pub const DEFAULT_HE_V2_BITRATE: u32 = 32_000;
+
+/// Which encoder a set of parameters selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Lc,
+    He,
+    HeV2,
+}
+
+/// How an HE-AAC stream's SBR / PS tools are declared in the
+/// advertised `AudioSpecificConfig` (§1.6.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SbrSignalling {
+    /// Backward-compatible explicit signalling: an AAC LC config with
+    /// the `syncExtensionType 0x2b7` trailer.
+    BackwardCompatible,
+    /// Hierarchical explicit signalling: `audioObjectType` 5 / 29 up
+    /// front.
+    Hierarchical,
+    /// Implicit signalling: a plain AAC LC config at the core rate;
+    /// the decoder finds the SBR data in the fill elements.
+    Implicit,
+}
+
+/// The encoder's own option keys (see [`make_encoder`]).
+#[derive(Debug, Clone, Default)]
+struct EncoderOptions {
+    profile: Option<Profile>,
+    frame_length: Option<u32>,
+    raw: Option<bool>,
+    sbr_signalling: Option<SbrSignalling>,
+    tns: Option<bool>,
+    pns: Option<bool>,
+    intensity_stereo: Option<bool>,
+    bandwidth: Option<f64>,
+}
+
+impl EncoderOptions {
+    /// Read the option bag. A key in another component's namespace
+    /// (`mp4.*`, `mkv.*`, … — a pipeline forwards container track
+    /// records to the encoder) is not ours to judge and is skipped; a
+    /// bare key or an `aac.`-prefixed one must be a known option with
+    /// a well-formed value. The decoder's own keys are known to the
+    /// codec and skipped, so one parameter set can configure both
+    /// ends of a transcode.
+    fn parse(options: &oxideav_core::CodecOptions) -> Result<Self> {
+        let mut out = Self::default();
+        for (key, value) in options.iter() {
+            let name = match key.split_once('.') {
+                Some(("aac", rest)) => rest,
+                Some(_) => continue,
+                None => key,
+            };
+            let bad = || {
+                Error::invalid(format!(
+                    "oxideav-aac encoder: option {key}={value:?} is not valid"
+                ))
+            };
+            let flag = || match value {
+                "true" | "1" | "on" => Ok(true),
+                "false" | "0" | "off" => Ok(false),
+                _ => Err(bad()),
+            };
+            match name {
+                "profile" => {
+                    out.profile = Some(match value {
+                        "lc" | "aac_lc" => Profile::Lc,
+                        "he" | "he_aac" | "he_aac_v1" => Profile::He,
+                        "he_v2" | "he_aac_v2" => Profile::HeV2,
+                        _ => return Err(bad()),
+                    });
+                }
+                "frame_length" => {
+                    out.frame_length = Some(match value {
+                        "1024" => 1024,
+                        "960" => 960,
+                        _ => return Err(bad()),
+                    });
+                }
+                "transport" => {
+                    out.raw = Some(match value {
+                        "adts" => false,
+                        "raw" => true,
+                        _ => return Err(bad()),
+                    });
+                }
+                "sbr_signalling" => {
+                    out.sbr_signalling = Some(match value {
+                        "backward_compatible" | "explicit" => SbrSignalling::BackwardCompatible,
+                        "hierarchical" => SbrSignalling::Hierarchical,
+                        "implicit" => SbrSignalling::Implicit,
+                        _ => return Err(bad()),
+                    });
+                }
+                "tns" => out.tns = Some(flag()?),
+                "pns" => out.pns = Some(flag()?),
+                "intensity_stereo" => out.intensity_stereo = Some(flag()?),
+                "bandwidth" => {
+                    let hz: f64 = value.parse().map_err(|_| bad())?;
+                    if !hz.is_finite() || hz <= 0.0 {
+                        return Err(bad());
+                    }
+                    out.bandwidth = Some(hz);
+                }
+                // Decoder-side keys of this codec.
+                "sbr_downsampled" | "sbr_low_power" | "sample_format" => {}
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "oxideav-aac encoder: unknown option {key:?}"
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The input sample layout `params` asks for (interleaved `i16` when
+/// unset — the historical contract).
+fn pcm_input(params: &CodecParameters, channels: u16) -> Result<PcmInput> {
+    let format = params.sample_format.unwrap_or(SampleFormat::S16);
+    if !matches!(
+        format,
+        SampleFormat::U8
+            | SampleFormat::U8P
+            | SampleFormat::S8
+            | SampleFormat::S16
+            | SampleFormat::S16P
+            | SampleFormat::S24
+            | SampleFormat::S32
+            | SampleFormat::S32P
+            | SampleFormat::F32
+            | SampleFormat::F32P
+            | SampleFormat::F64
+            | SampleFormat::F64P
+    ) {
+        return Err(Error::unsupported(format!(
+            "oxideav-aac encoder: no input mapping for sample format {format:?}"
+        )));
+    }
+    let mut order = [0u8; MAX_CHANNELS];
+    for (i, o) in order.iter_mut().enumerate() {
+        *o = i as u8;
+    }
+    // Frames arrive in the named layout's speaker order; the encoder
+    // reads its canonical (rank) order.
+    if let Some(layout) = params.channel_layout {
+        let positions = layout.positions();
+        if positions.len() == usize::from(channels) && positions.len() <= MAX_CHANNELS {
+            let mut ranked: Vec<(usize, usize)> = positions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &p)| crate::channel_map::canonical_rank(p).map(|r| (r, i)))
+                .collect();
+            if ranked.len() == positions.len() {
+                ranked.sort_unstable();
+                for (slot, (_, i)) in order.iter_mut().zip(ranked) {
+                    *slot = i as u8;
+                }
+            }
+        }
+    }
+    Ok(PcmInput {
+        format,
+        channels: usize::from(channels),
+        order,
+    })
+}
+
 /// Build a boxed AAC [`Encoder`] from `params`.
 ///
 /// Honoured parameters:
@@ -84,24 +276,44 @@ pub const DEFAULT_BITRATE_PER_CHANNEL: u32 = 64_000;
 ///   Table 1.19 configuration. `DiscreteN` carries no speakers and
 ///   falls back to the count rule.
 /// * `bit_rate` (default 64 kbps × channels) — the rate-loop target.
-/// * `sample_format` — must be [`SampleFormat::S16`] (or unset).
+/// * `sample_format` (default [`SampleFormat::S16`]) — the layout of
+///   the [`Frame::Audio`] planes fed to
+///   [`send_frame`](Encoder::send_frame); every
+///   [`SampleFormat`] is accepted. Interleaved formats arrive in one
+///   plane, planar ones (`S16P`, `S32P`, `F32P`, `F64P`, `U8P`) in
+///   one plane per channel. Float samples are normalised to ±1.0 and
+///   reach the analysis filterbank without being rounded to 16 bits;
+///   24- and 32-bit integers keep their full resolution the same way.
+///   A NaN is coded as silence and values beyond full scale clip to
+///   it.
+/// * `extradata` — an `AudioSpecificConfig` selecting the profile
+///   (see the module documentation).
+///
+/// Options (`params.options`; bare or `aac.`-prefixed, unknown ones
+/// are an error, keys in another namespace such as `mp4.*` are
+/// ignored):
+///
+/// | key | values | meaning |
+/// |-----|--------|---------|
+/// | `profile` | `lc` (default), `he`, `he_v2` | AAC LC, HE-AAC v1 (SBR), HE-AAC v2 (SBR + PS) |
+/// | `frame_length` | `1024` (default), `960` | §4.5.1.1 frame length (AAC LC; 960 implies `transport=raw`) |
+/// | `transport` | `adts` (default), `raw` | packets are ADTS frames, or bare access units configured by `output_params().extradata` (MP4 / Matroska carriage) |
+/// | `sbr_signalling` | `backward_compatible` (default), `hierarchical`, `implicit` | how the advertised ASC of an HE-AAC stream declares SBR / PS (§1.6.5) |
+/// | `tns` | bool (default `true`) | §4.6.9 temporal noise shaping |
+/// | `pns` | bool (default `false`) | §4.6.13 perceptual noise substitution |
+/// | `intensity_stereo` | bool (default `false`) | §4.6.8.2 intensity stereo |
+/// | `bandwidth` | Hz | coded bandwidth of the AAC LC encoder (default from the bitrate) |
 ///
 /// Anything unsupported surfaces as [`Error::Unsupported`] /
 /// [`Error::invalid`] at construction time, per the registry's
 /// init-time-fallback contract.
 pub fn make_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
+    let options = EncoderOptions::parse(&params.options)?;
     let mut frame_family = FrameFamily::Lc1024;
-    let sample_rate = params.sample_rate.unwrap_or(44_100);
-    let channels = params.channels.unwrap_or(2);
-    if let Some(fmt) = params.sample_format
-        && fmt != SampleFormat::S16
-    {
-        return Err(Error::unsupported(
-            "oxideav-aac encoder accepts interleaved S16 input only",
-        ));
-    }
+    let mut params = std::borrow::Cow::Borrowed(params);
+    let mut profile = options.profile;
     // An SBR-signalling AudioSpecificConfig in extradata selects the
-    // HE-AAC v1 profile.
+    // HE-AAC profiles.
     if !params.extradata.is_empty() {
         let asc = crate::asc::AudioSpecificConfig::parse_bits_bounded(
             &mut oxideav_core::bits::BitReader::new(&params.extradata),
@@ -128,28 +340,57 @@ pub fn make_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
                 .unwrap_or(asc.sample_rate * 2);
             if params.sample_rate.is_some_and(|r| r != out_rate) {
                 return Err(Error::invalid(
-                    "oxideav-aac encoder: extradata ASC extension rate disagrees                      with params.sample_rate",
+                    "oxideav-aac encoder: extradata ASC extension rate disagrees \
+                     with params.sample_rate",
                 ));
             }
-            let mut p = params.clone();
+            let ps = asc.ps_present || probe_ps;
+            let from_asc = if ps { Profile::HeV2 } else { Profile::He };
+            if profile.is_some_and(|p| p != from_asc) {
+                return Err(Error::invalid(
+                    "oxideav-aac encoder: profile option disagrees with the extradata ASC",
+                ));
+            }
+            profile = Some(from_asc);
+            let p = params.to_mut();
             p.sample_rate = Some(out_rate);
-            if asc.ps_present || probe_ps {
+            if p.channels.is_none() {
                 // HE-AAC v2: the ASC's channelConfiguration (1) is the
                 // core; the input is stereo.
-                if p.channels.is_none() {
-                    p.channels = Some(2);
-                }
-                return make_he_aac_v2_encoder(&p);
+                p.channels = Some(if ps {
+                    2
+                } else {
+                    asc.channel_configuration.max(1).into()
+                });
             }
-            if p.channels.is_none() {
-                p.channels = Some(asc.channel_configuration.max(1).into());
-            }
-            return make_he_aac_encoder(&p);
+        } else {
+            // A plain AAC ASC: the LC encoder, under the ASC's
+            // §4.5.1.1 frame-length family (frameLengthFlag).
+            frame_family = asc.ga_body.frame_length.family(asc.aot);
         }
-        // A plain AAC ASC: fall through to the LC encoder, under the
-        // ASC's §4.5.1.1 frame-length family (frameLengthFlag).
-        frame_family = asc.ga_body.frame_length.family(asc.aot);
     }
+    match profile {
+        Some(Profile::He) => return build_he(&params, &options, false),
+        Some(Profile::HeV2) => return build_he(&params, &options, true),
+        Some(Profile::Lc) | None => {}
+    }
+    let params: &CodecParameters = &params;
+    match options.frame_length {
+        Some(960) => frame_family = FrameFamily::Lc960,
+        Some(_) if frame_family != FrameFamily::Lc1024 => {
+            return Err(Error::invalid(
+                "oxideav-aac encoder: frame_length option disagrees with the extradata ASC",
+            ));
+        }
+        _ => {}
+    }
+    if options.sbr_signalling.is_some() {
+        return Err(Error::invalid(
+            "oxideav-aac encoder: sbr_signalling applies to the HE-AAC profiles",
+        ));
+    }
+    let sample_rate = params.sample_rate.unwrap_or(44_100);
+    let channels = params.channels.unwrap_or(2);
     // A named non-default speaker set (or the 7-channel count with no
     // Table 1.19 default) goes through a PCE-described layout.
     let positions: Option<Vec<oxideav_core::ChannelPosition>> = match params.channel_layout {
@@ -174,11 +415,7 @@ pub fn make_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
         .bit_rate
         .map(|b| b.min(u64::from(u32::MAX)) as u32)
         .unwrap_or(DEFAULT_BITRATE_PER_CHANNEL * u32::from(channels));
-    let config = EncoderConfig {
-        sample_rate,
-        channels: channels as u8,
-        bitrate,
-    };
+    let config = EncoderConfig::new(sample_rate, channels as u8, bitrate);
     let mut stream = match &positions {
         Some(p) => StreamEncoder::with_layout(config, p),
         None => StreamEncoder::new(config),
@@ -189,11 +426,32 @@ pub fn make_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
             .set_frame_family(frame_family)
             .map_err(|e| Error::unsupported(format!("oxideav-aac encoder frame length: {e}")))?;
     }
+    // The 960-line family has no ADTS signalling: bare access units.
+    let raw = frame_family != FrameFamily::Lc1024;
+    if options.raw == Some(false) && raw {
+        return Err(Error::unsupported(
+            "oxideav-aac encoder: ADTS cannot signal the 960-line frame length",
+        ));
+    }
+    stream.set_raw(raw || options.raw == Some(true));
+    if let Some(on) = options.tns {
+        stream.set_tns(on);
+    }
+    if let Some(on) = options.pns {
+        stream.set_pns(on);
+    }
+    if let Some(on) = options.intensity_stereo {
+        stream.set_intensity_stereo(on);
+    }
+    if let Some(hz) = options.bandwidth {
+        stream.set_bandwidth(Some(hz));
+    }
 
+    let input = pcm_input(params, channels)?;
     let mut out_params = CodecParameters::audio(CodecId::new(CODEC_ID_STR));
     out_params.sample_rate = Some(sample_rate);
     out_params.channels = Some(channels);
-    out_params.sample_format = Some(SampleFormat::S16);
+    out_params.sample_format = Some(input.format);
     out_params.bit_rate = Some(u64::from(bitrate));
     // The out-of-band AudioSpecificConfig (§1.6.2.1) every
     // non-ADTS carrier needs up front: the MP4 `esds`
@@ -207,16 +465,21 @@ pub fn make_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
         .channel_layout
         .or_else(|| (channels == 7 && positions.is_some()).then_some(ChannelLayout::Surround61));
 
-    Ok(Box::new(AacEncoder {
+    let hop = stream.frame_len();
+    let priming = stream.priming_samples();
+    Ok(Box::new(PacketEncoder {
+        priming,
         codec_id: CodecId::new(CODEC_ID_STR),
         out_params,
-        stream,
+        core: Core::Lc(Box::new(stream)),
         time_base: TimeBase::new(1, i64::from(sample_rate)),
-        pending_pcm: Vec::new(),
+        input,
+        hop,
+        pending: Vec::new(),
         packets: VecDeque::new(),
         samples_emitted: 0,
+        samples_in: 0,
         flushed: false,
-        raw: frame_family != FrameFamily::Lc1024,
     }))
 }
 
@@ -265,60 +528,20 @@ fn is_default_speaker_set(positions: &[oxideav_core::ChannelPosition]) -> bool {
 /// * `channels` (default 2) — 1 (SCE) or 2 (CPE).
 /// * `bit_rate` (default 32 kbps × channels) — the total target; the
 ///   SBR side info is charged inside it.
-/// * `sample_format` — must be [`SampleFormat::S16`] (or unset).
+/// * `sample_format` and the `transport` / `sbr_signalling` / `tns` /
+///   `pns` / `intensity_stereo` options — as for [`make_encoder`].
 ///
 /// Packets carry 2048 samples of the output rate each (`duration`
 /// 2048 in a `1/sample_rate` time base).
 pub fn make_he_aac_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
-    let sample_rate = params.sample_rate.unwrap_or(44_100);
-    let channels = params.channels.unwrap_or(2);
-    if let Some(fmt) = params.sample_format
-        && fmt != SampleFormat::S16
-    {
-        return Err(Error::unsupported(
-            "oxideav-aac encoder accepts interleaved S16 input only",
+    let options = EncoderOptions::parse(&params.options)?;
+    if options.profile.is_some_and(|p| p != Profile::He) {
+        return Err(Error::invalid(
+            "oxideav-aac HE-AAC encoder: profile option selects another encoder",
         ));
     }
-    if !(1..=2).contains(&channels) {
-        return Err(Error::unsupported(
-            "oxideav-aac HE-AAC encoder supports 1 or 2 channels",
-        ));
-    }
-    let bitrate = params
-        .bit_rate
-        .map(|b| b.min(u64::from(u32::MAX)) as u32)
-        .unwrap_or(DEFAULT_HE_BITRATE_PER_CHANNEL * u32::from(channels));
-    let stream = HeAacEncoder::new(HeAacConfig::new(sample_rate, channels as u8, bitrate))
-        .map_err(|e| Error::invalid(format!("oxideav-aac HE-AAC encoder config: {e}")))?;
-
-    let mut out_params = CodecParameters::audio(CodecId::new(CODEC_ID_STR));
-    out_params.sample_rate = Some(sample_rate);
-    out_params.channels = Some(channels);
-    out_params.sample_format = Some(SampleFormat::S16);
-    out_params.bit_rate = Some(u64::from(bitrate));
-    // Explicit signalling for containers: the backward-compatible ASC.
-    out_params.extradata = stream.audio_specific_config(false);
-
-    Ok(Box::new(HeAacPacketEncoder {
-        codec_id: CodecId::new(CODEC_ID_STR),
-        out_params,
-        stream,
-        time_base: TimeBase::new(1, i64::from(sample_rate)),
-        pending_pcm: Vec::new(),
-        packets: VecDeque::new(),
-        samples_emitted: 0,
-        flushed: false,
-    }))
+    build_he(params, &options, false)
 }
-
-/// Default HE-AAC target bitrate per channel (bits/second): 32 kbps —
-/// the operating point the SBR tool is built for.
-pub const DEFAULT_HE_BITRATE_PER_CHANNEL: u32 = 32_000;
-
-/// Default HE-AAC v2 total bitrate (bits/second): 32 kbps for the
-/// stereo pair — the mono core + SBR + PS operating point the
-/// parametric stereo tool is built for.
-pub const DEFAULT_HE_V2_BITRATE: u32 = 32_000;
 
 /// Build a boxed HE-AAC v2 [`Encoder`]: a stereo input coded as one
 /// half-rate AAC-LC SCE plus the SBR tool plus the Annex 8.A
@@ -332,215 +555,283 @@ pub const DEFAULT_HE_V2_BITRATE: u32 = 32_000;
 ///   half must be a Table 1.18 ADTS rate (so 16 000 … 96 000 Hz).
 /// * `channels` — must be 2 (or unset).
 /// * `bit_rate` (default 32 kbps) — the total target for the pair.
-/// * `sample_format` — must be [`SampleFormat::S16`] (or unset).
+/// * `sample_format` and the `transport` / `sbr_signalling` / `tns` /
+///   `pns` options — as for [`make_encoder`].
 ///
 /// Packets carry 2048 stereo samples of the output rate each; the
 /// advertised extradata is the backward-compatible HE-AAC v2 ASC
 /// (`sbrPresentFlag` + `psPresentFlag`).
 pub fn make_he_aac_v2_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
-    let sample_rate = params.sample_rate.unwrap_or(44_100);
-    let channels = params.channels.unwrap_or(2);
-    if let Some(fmt) = params.sample_format
-        && fmt != SampleFormat::S16
-    {
-        return Err(Error::unsupported(
-            "oxideav-aac encoder accepts interleaved S16 input only",
+    let options = EncoderOptions::parse(&params.options)?;
+    if options.profile.is_some_and(|p| p != Profile::HeV2) {
+        return Err(Error::invalid(
+            "oxideav-aac HE-AAC v2 encoder: profile option selects another encoder",
         ));
     }
-    if channels != 2 {
+    build_he(params, &options, true)
+}
+
+/// The HE-AAC v1 (`ps == false`) / v2 (`ps == true`) encoder behind
+/// [`make_he_aac_encoder`] / [`make_he_aac_v2_encoder`].
+fn build_he(
+    params: &CodecParameters,
+    options: &EncoderOptions,
+    ps: bool,
+) -> Result<Box<dyn Encoder>> {
+    let sample_rate = params.sample_rate.unwrap_or(44_100);
+    let channels = params.channels.unwrap_or(2);
+    if ps && channels != 2 {
         return Err(Error::unsupported(
             "oxideav-aac HE-AAC v2 encoder codes a stereo input",
         ));
     }
+    if !(1..=2).contains(&channels) {
+        return Err(Error::unsupported(
+            "oxideav-aac HE-AAC encoder supports 1 or 2 channels",
+        ));
+    }
+    if options.frame_length.is_some_and(|n| n != 1024) {
+        return Err(Error::unsupported(
+            "oxideav-aac HE-AAC encoder codes 1024-line core frames",
+        ));
+    }
+    if options.bandwidth.is_some() || (ps && options.intensity_stereo.is_some()) {
+        return Err(Error::invalid(
+            "oxideav-aac HE-AAC encoder: option does not apply to this profile",
+        ));
+    }
+    let default_rate = if ps {
+        DEFAULT_HE_V2_BITRATE
+    } else {
+        DEFAULT_HE_BITRATE_PER_CHANNEL * u32::from(channels)
+    };
     let bitrate = params
         .bit_rate
         .map(|b| b.min(u64::from(u32::MAX)) as u32)
-        .unwrap_or(DEFAULT_HE_V2_BITRATE);
-    let stream = HeAacEncoder::new(HeAacConfig::new_v2(sample_rate, bitrate))
-        .map_err(|e| Error::invalid(format!("oxideav-aac HE-AAC v2 encoder config: {e}")))?;
+        .unwrap_or(default_rate);
+    let config = if ps {
+        HeAacConfig::new_v2(sample_rate, bitrate)
+    } else {
+        HeAacConfig::new(sample_rate, channels as u8, bitrate)
+    };
+    let mut stream = HeAacEncoder::new(config)
+        .map_err(|e| Error::invalid(format!("oxideav-aac HE-AAC encoder config: {e}")))?;
+    stream.set_raw(options.raw == Some(true));
+    if let Some(on) = options.tns {
+        stream.set_tns(on);
+    }
+    if let Some(on) = options.pns {
+        stream.set_pns(on);
+    }
+    if let Some(on) = options.intensity_stereo {
+        stream.set_intensity_stereo(on);
+    }
 
+    let input = pcm_input(params, channels)?;
     let mut out_params = CodecParameters::audio(CodecId::new(CODEC_ID_STR));
     out_params.sample_rate = Some(sample_rate);
-    out_params.channels = Some(2);
-    out_params.sample_format = Some(SampleFormat::S16);
+    out_params.channels = Some(channels);
+    out_params.sample_format = Some(input.format);
     out_params.bit_rate = Some(u64::from(bitrate));
-    out_params.extradata = stream.audio_specific_config(false);
+    // The advertised ASC: explicit backward-compatible signalling
+    // unless the caller asks otherwise.
+    out_params.extradata = match options
+        .sbr_signalling
+        .unwrap_or(SbrSignalling::BackwardCompatible)
+    {
+        SbrSignalling::BackwardCompatible => stream.audio_specific_config(false),
+        SbrSignalling::Hierarchical => stream.audio_specific_config(true),
+        SbrSignalling::Implicit => crate::asc_writer::aac_lc_asc(
+            stream.core_sample_rate(),
+            if ps { 1 } else { channels as u8 },
+        ),
+    };
 
-    Ok(Box::new(HeAacPacketEncoder {
+    let priming = stream.priming_samples();
+    Ok(Box::new(PacketEncoder {
+        priming,
         codec_id: CodecId::new(CODEC_ID_STR),
         out_params,
-        stream,
+        core: Core::He(Box::new(stream)),
         time_base: TimeBase::new(1, i64::from(sample_rate)),
-        pending_pcm: Vec::new(),
+        input,
+        hop: HE_FRAME_LEN,
+        pending: Vec::new(),
         packets: VecDeque::new(),
         samples_emitted: 0,
+        samples_in: 0,
         flushed: false,
     }))
 }
 
-/// Frame-to-packet adaptor wrapping [`HeAacEncoder`] in the framework
-/// [`Encoder`] trait (2048-sample hops at the output rate).
-struct HeAacPacketEncoder {
-    codec_id: CodecId,
-    out_params: CodecParameters,
-    stream: HeAacEncoder,
-    time_base: TimeBase,
-    pending_pcm: Vec<i16>,
-    packets: VecDeque<Packet>,
-    samples_emitted: i64,
-    flushed: bool,
+/// How one [`SampleFormat`] lays its samples out in an
+/// [`oxideav_core::AudioFrame`]: bytes per sample, planar or
+/// interleaved, and the byte-to-amplitude rule.
+#[derive(Debug, Clone, Copy)]
+struct PcmInput {
+    format: SampleFormat,
+    channels: usize,
+    /// Encoder channel `i` (the canonical interleave of
+    /// [`crate::channel_map`]) is input channel `order[i]`; identity
+    /// unless a named `channel_layout` lists its speakers in another
+    /// order.
+    order: [u8; MAX_CHANNELS],
 }
 
-impl HeAacPacketEncoder {
-    fn drain_hops(&mut self) -> Result<()> {
-        let ch = usize::from(self.out_params.channels.unwrap_or(1)).max(1);
-        let hop = HE_FRAME_LEN * ch;
-        while self.pending_pcm.len() >= hop {
-            let chunk: Vec<i16> = self.pending_pcm.drain(..hop).collect();
-            let bytes = self
-                .stream
-                .encode_frame(&chunk)
-                .map_err(|e| Error::invalid(format!("oxideav-aac HE encode: {e}")))?;
-            self.push_packet(bytes);
-        }
-        Ok(())
-    }
+/// Most channels a registry encoder takes (7.1).
+const MAX_CHANNELS: usize = 8;
 
-    fn push_packet(&mut self, bytes: Vec<u8>) {
-        let pkt = Packet::new(0, self.time_base, bytes)
-            .with_pts(self.samples_emitted)
-            .with_duration(HE_FRAME_LEN as i64)
-            .with_keyframe(true);
-        self.samples_emitted += HE_FRAME_LEN as i64;
-        self.packets.push_back(pkt);
-    }
-}
-
-impl Encoder for HeAacPacketEncoder {
-    fn codec_id(&self) -> &CodecId {
-        &self.codec_id
-    }
-
-    fn output_params(&self) -> &CodecParameters {
-        &self.out_params
-    }
-
-    fn send_frame(&mut self, frame: &Frame) -> Result<()> {
-        if self.flushed {
-            return Err(Error::invalid("send_frame after flush"));
-        }
-        let audio = match frame {
-            Frame::Audio(a) => a,
-            // A mid-stream input shape change: the rate loop, band
-            // tables and element plan are fixed at construction.
-            Frame::StreamParams(_) => {
-                return Err(Error::unsupported(
-                    "oxideav-aac encoder cannot re-configure mid-stream",
-                ));
+impl PcmInput {
+    /// One sample at the head of `b`, normalised to ±1.0 (full scale
+    /// of every integer format is its most negative code).
+    fn sample(format: SampleFormat, b: &[u8]) -> f64 {
+        let v = match format {
+            SampleFormat::U8 | SampleFormat::U8P => (f64::from(b[0]) - 128.0) / 128.0,
+            SampleFormat::S8 => f64::from(b[0] as i8) / 128.0,
+            SampleFormat::S16 | SampleFormat::S16P => {
+                f64::from(i16::from_le_bytes([b[0], b[1]])) / 32_768.0
             }
-            _ => return Err(Error::invalid("oxideav-aac encoder accepts audio frames")),
+            SampleFormat::S24 => {
+                f64::from(i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) / 8_388_608.0
+            }
+            SampleFormat::S32 | SampleFormat::S32P => {
+                f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])) / 2_147_483_648.0
+            }
+            SampleFormat::F32 | SampleFormat::F32P => {
+                f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            }
+            SampleFormat::F64 | SampleFormat::F64P => {
+                f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+            }
+            // Rejected at construction (`pcm_input`).
+            _ => 0.0,
         };
-        let plane = match audio.data.as_slice() {
-            [p] => p,
-            _ => {
+        // Float input is taken as it comes, except for what the
+        // analysis chain cannot represent: a NaN is silence, and
+        // anything beyond full scale (infinities included) clips to
+        // it — the level every integer output stage saturates at.
+        if v.is_nan() { 0.0 } else { v.clamp(-1.0, 1.0) }
+    }
+
+    /// Append one frame's samples to `out`, interleaved in the
+    /// canonical channel order.
+    fn append(&self, audio: &oxideav_core::AudioFrame, out: &mut Vec<f64>) -> Result<()> {
+        let width = self.format.bytes_per_sample();
+        if self.format.is_planar() {
+            if audio.data.len() != self.channels {
+                return Err(Error::invalid(format!(
+                    "oxideav-aac encoder expects {} planes of {:?} (one per channel), got {}",
+                    self.channels,
+                    self.format,
+                    audio.data.len()
+                )));
+            }
+            let len = audio.data[0].len();
+            if !len.is_multiple_of(width) || audio.data.iter().any(|p| p.len() != len) {
                 return Err(Error::invalid(
-                    "oxideav-aac encoder expects one interleaved S16 plane",
+                    "oxideav-aac encoder: planes differ in length or hold a partial sample",
                 ));
             }
-        };
-        if plane.len() % 2 != 0 {
-            return Err(Error::invalid("odd byte count in S16 plane"));
-        }
-        self.pending_pcm.extend(
-            plane
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| i16::from_le_bytes([b[0], b[1]])),
-        );
-        self.drain_hops()
-    }
-
-    fn receive_packet(&mut self) -> Result<Packet> {
-        if let Some(pkt) = self.packets.pop_front() {
-            return Ok(pkt);
-        }
-        if self.flushed {
-            Err(Error::Eof)
+            let n = len / width;
+            out.reserve(n * self.channels);
+            for k in 0..n {
+                for &src in &self.order[..self.channels] {
+                    let plane = &audio.data[usize::from(src)];
+                    out.push(Self::sample(self.format, &plane[k * width..]));
+                }
+            }
         } else {
-            Err(Error::NeedMore)
+            let plane = match audio.data.as_slice() {
+                [p] => p,
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "oxideav-aac encoder expects one interleaved {:?} plane",
+                        self.format
+                    )));
+                }
+            };
+            if !plane.len().is_multiple_of(width * self.channels) {
+                return Err(Error::invalid(
+                    "oxideav-aac encoder: plane holds a partial sample frame",
+                ));
+            }
+            let frame = width * self.channels;
+            out.reserve(plane.len() / width);
+            for samples in plane.chunks_exact(frame) {
+                for &src in &self.order[..self.channels] {
+                    out.push(Self::sample(
+                        self.format,
+                        &samples[usize::from(src) * width..],
+                    ));
+                }
+            }
         }
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        if self.flushed {
-            return Ok(());
-        }
-        if !self.pending_pcm.is_empty() {
-            let chunk: Vec<i16> = std::mem::take(&mut self.pending_pcm);
-            let bytes = self
-                .stream
-                .encode_frame(&chunk)
-                .map_err(|e| Error::invalid(format!("oxideav-aac HE encode: {e}")))?;
-            self.push_packet(bytes);
-        }
-        let bytes = self
-            .stream
-            .finish()
-            .map_err(|e| Error::invalid(format!("oxideav-aac HE flush: {e}")))?;
-        self.push_packet(bytes);
-        self.flushed = true;
         Ok(())
     }
 }
 
-/// Frame-to-packet adaptor wrapping [`StreamEncoder`] in the
-/// framework [`Encoder`] trait.
-struct AacEncoder {
+/// The stream encoder behind a [`PacketEncoder`].
+enum Core {
+    /// AAC LC (1024- or 960-line), ADTS frames or bare access units.
+    Lc(Box<StreamEncoder>),
+    /// HE-AAC v1 / v2.
+    He(Box<HeAacEncoder>),
+}
+
+/// Frame-to-packet adaptor wrapping [`StreamEncoder`] /
+/// [`HeAacEncoder`] in the framework [`Encoder`] trait.
+struct PacketEncoder {
     codec_id: CodecId,
     out_params: CodecParameters,
-    stream: StreamEncoder,
+    core: Core,
     time_base: TimeBase,
-    /// Interleaved samples not yet forming a whole 1024-sample hop.
-    pending_pcm: Vec<i16>,
-    /// Encoded ADTS frames awaiting `receive_packet`.
+    input: PcmInput,
+    /// Samples per channel per packet (1024 / 960 for LC, 2048 at the
+    /// output rate for HE-AAC).
+    hop: usize,
+    /// Interleaved samples (normalised to ±1.0) not yet forming a
+    /// whole hop.
+    pending: Vec<f64>,
+    /// Encoded packets awaiting `receive_packet`.
     packets: VecDeque<Packet>,
     /// Per-channel input samples consumed into emitted packets —
     /// drives `pts`.
     samples_emitted: i64,
+    /// Per-channel input samples received so far.
+    samples_in: u64,
+    /// Decoded-stream lag behind the input, in samples per channel.
+    priming: usize,
     flushed: bool,
-    /// Packets are bare access units (the 960-line family, which ADTS
-    /// cannot signal) configured by the advertised extradata ASC,
-    /// instead of ADTS frames.
-    raw: bool,
 }
 
-impl AacEncoder {
-    /// Encode every complete hop sitting in `pending_pcm`.
-    fn drain_hops(&mut self) -> Result<()> {
-        let ch = usize::from(self.out_params.channels.unwrap_or(1)).max(1);
-        let hop = self.stream.frame_len() * ch;
-        while self.pending_pcm.len() >= hop {
-            let chunk: Vec<i16> = self.pending_pcm.drain(..hop).collect();
-            let bytes = self.encode_hop(&chunk)?;
-            self.push_packet(bytes);
-        }
-        Ok(())
-    }
-
-    fn encode_hop(&mut self, chunk: &[i16]) -> Result<Vec<u8>> {
-        if self.raw {
-            self.stream.encode_access_unit(chunk)
-        } else {
-            self.stream.encode_frame(chunk)
+impl PacketEncoder {
+    fn encode_hop(&mut self, chunk: &[f64]) -> Result<Vec<u8>> {
+        match &mut self.core {
+            Core::Lc(s) => s.encode_frame_f64(chunk),
+            Core::He(s) => s.encode_frame_f64(chunk),
         }
         .map_err(|e| Error::invalid(format!("oxideav-aac encode: {e}")))
     }
 
+    /// Encode every complete hop sitting in `pending`.
+    fn drain_hops(&mut self) -> Result<()> {
+        let hop = self.hop * self.input.channels;
+        let mut pos = 0;
+        while self.pending.len() - pos >= hop {
+            let chunk: Vec<f64> = self.pending[pos..pos + hop].to_vec();
+            pos += hop;
+            let bytes = self.encode_hop(&chunk)?;
+            self.push_packet(bytes);
+        }
+        self.pending.drain(..pos);
+        Ok(())
+    }
+
     fn push_packet(&mut self, bytes: Vec<u8>) {
-        let n = self.stream.frame_len() as i64;
+        let n = self.hop as i64;
         let pkt = Packet::new(0, self.time_base, bytes)
             .with_pts(self.samples_emitted)
+            .with_dts(self.samples_emitted)
             .with_duration(n)
             .with_keyframe(true);
         self.samples_emitted += n;
@@ -548,7 +839,7 @@ impl AacEncoder {
     }
 }
 
-impl Encoder for AacEncoder {
+impl Encoder for PacketEncoder {
     fn codec_id(&self) -> &CodecId {
         &self.codec_id
     }
@@ -572,24 +863,9 @@ impl Encoder for AacEncoder {
             }
             _ => return Err(Error::invalid("oxideav-aac encoder accepts audio frames")),
         };
-        let plane = match audio.data.as_slice() {
-            [p] => p,
-            _ => {
-                return Err(Error::invalid(
-                    "oxideav-aac encoder expects one interleaved S16 plane",
-                ));
-            }
-        };
-        if plane.len() % 2 != 0 {
-            return Err(Error::invalid("odd byte count in S16 plane"));
-        }
-        self.pending_pcm.extend(
-            plane
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| i16::from_le_bytes([b[0], b[1]])),
-        );
+        let before = self.pending.len();
+        self.input.append(audio, &mut self.pending)?;
+        self.samples_in += ((self.pending.len() - before) / self.input.channels) as u64;
         self.drain_hops()
     }
 
@@ -609,19 +885,26 @@ impl Encoder for AacEncoder {
             return Ok(());
         }
         // Zero-pad any partial hop into a final content frame…
-        if !self.pending_pcm.is_empty() {
-            let chunk: Vec<i16> = std::mem::take(&mut self.pending_pcm);
+        if !self.pending.is_empty() {
+            let chunk: Vec<f64> = std::mem::take(&mut self.pending);
             let bytes = self.encode_hop(&chunk)?;
             self.push_packet(bytes);
         }
-        // …then emit the overlap-flush frame.
-        let bytes = if self.raw {
-            self.stream.finish_access_unit()
-        } else {
-            self.stream.finish()
+        // …then emit the frames that carry the tail of the signal out
+        // of the encoder delay: at least one, and as many as it takes
+        // for the decoded stream to reach the last input sample.
+        let end = self.samples_in + self.priming as u64;
+        loop {
+            let tail = match &mut self.core {
+                Core::Lc(s) => s.finish(),
+                Core::He(s) => s.finish(),
+            }
+            .map_err(|e| Error::invalid(format!("oxideav-aac flush: {e}")))?;
+            self.push_packet(tail);
+            if self.samples_emitted as u64 >= end {
+                break;
+            }
         }
-        .map_err(|e| Error::invalid(format!("oxideav-aac flush: {e}")))?;
-        self.push_packet(bytes);
         self.flushed = true;
         Ok(())
     }
@@ -677,9 +960,6 @@ mod tests {
         assert!(make_encoder(&params(44_100, 6, None)).is_ok());
         assert!(make_encoder(&params(44_100, 8, None)).is_ok());
         assert!(make_encoder(&params(44_055, 1, None)).is_err());
-        let mut p = params(44_100, 2, None);
-        p.sample_format = Some(SampleFormat::F32);
-        assert!(make_encoder(&p).is_err());
     }
 
     /// A named non-default layout (and the bare 7-channel count)

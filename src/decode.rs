@@ -222,6 +222,8 @@ pub struct StreamDecoder {
     /// Restart every element's PNS generator at each frame from the
     /// frame's bytes ([`Self::set_pns_frame_seed`]).
     pns_frame_seed: bool,
+    /// [`Self::speaker_positions`].
+    speakers: Option<Vec<oxideav_core::ChannelPosition>>,
 }
 
 /// Per-element decoder settings a [`StreamDecoder`] installs on every
@@ -254,6 +256,19 @@ impl StreamDecoder {
     #[must_use]
     pub fn new() -> Self {
         StreamDecoder::default()
+    }
+
+    /// The speaker behind each channel of the most recently decoded
+    /// frame, in the frame's interleave order: the Table 1.19
+    /// assignment of a default `channelConfiguration`, or the §8.5.2.2
+    /// assignment of the active `program_config_element()`. `None`
+    /// before the first frame, under [`Self::set_declaration_order`],
+    /// and when the configuration assigns no speakers (a PCE whose
+    /// lists have no mapping, or one the frame's elements do not
+    /// match).
+    #[must_use]
+    pub fn speaker_positions(&self) -> Option<&[oxideav_core::ChannelPosition]> {
+        self.speakers.as_deref()
     }
 
     /// Capture raw-data-block and ER raw-data-block PCM before i16
@@ -754,6 +769,7 @@ impl StreamDecoder {
             // active §8.5.2.2 PCE instead, when one is installed and it
             // maps onto canonical positions; otherwise element order is
             // kept.
+            let mut canonical = !self.declaration_order;
             let channels =
                 if self.declaration_order {
                     match (channel_configuration, self.program_config.as_ref()) {
@@ -772,11 +788,23 @@ impl StreamDecoder {
                         crate::channel_map::pce_reorder_permutation(pce, &element_desc)
                     }) {
                         Some(perm) => crate::channel_map::apply_permutation(&perm, channels),
-                        None => channels,
+                        None => {
+                            canonical = false;
+                            channels
+                        }
                     }
                 } else {
                     crate::channel_map::reorder_channels(channel_configuration, channels)
                 };
+            self.speakers = canonical
+                .then(|| {
+                    crate::channel_map::output_positions(
+                        channel_configuration,
+                        self.program_config.as_ref(),
+                        channels.len(),
+                    )
+                })
+                .flatten();
 
             match frame_channels {
                 None => frame_channels = Some(channels.len()),
@@ -1268,6 +1296,11 @@ impl StreamDecoder {
         } else {
             crate::channel_map::reorder_channels(channel_configuration, channels)
         };
+        self.speakers = (!self.declaration_order)
+            .then(|| {
+                crate::channel_map::output_positions(channel_configuration, None, channels.len())
+            })
+            .flatten();
         let pcm = interleave_s16(&channels)?;
         if let Some(output) = &mut self.float_pcm {
             output.clear();
@@ -1393,6 +1426,11 @@ impl StreamDecoder {
         } else {
             crate::channel_map::reorder_channels(channel_configuration, channels)
         };
+        self.speakers = (!self.declaration_order)
+            .then(|| {
+                crate::channel_map::output_positions(channel_configuration, None, channels.len())
+            })
+            .flatten();
         let pcm = interleave_s16(&channels)?;
         if let Some(output) = &mut self.float_pcm {
             output.clear();

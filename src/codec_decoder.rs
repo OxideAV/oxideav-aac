@@ -30,8 +30,9 @@
 //!   [`AudioFrame`] per decoded access unit: [`FRAME_LEN`] = 1024
 //!   samples per channel for the default frame family (960 / 512 /
 //!   480 under the §4.5.1.1 families a LATM-carried ASC can select,
-//!   2048 for a dual-rate SBR frame), interleaved little-endian
-//!   `i16` in element order ([`SampleFormat::S16`]).
+//!   2048 for a dual-rate SBR frame), in the selected sample format
+//!   (interleaved little-endian `i16`, [`SampleFormat::S16`], unless
+//!   asked otherwise — see *Output format*).
 //! * [`flush`](Decoder::flush) marks end-of-stream so subsequent
 //!   `receive_frame` calls return [`Error::Eof`] once the pending queue
 //!   drains.
@@ -43,13 +44,24 @@
 //!
 //! ## Output format
 //!
-//! The decoder emits **interleaved** S16 PCM in `Frame::Audio`:
-//! `data.len() == 1`, the single plane holding
-//! `samples_per_channel * channels * 2` little-endian `i16` bytes in the
-//! §4.4.2.1 element order an SCE/LFE contributes one channel, a CPE two.
-//! The §4.6.11 [`pcm`](crate::pcm) output stage has already applied the
-//! §1.3 `NINT()` round-half-away-from-zero and the 16-bit saturation, so
-//! this layer only widens each `i16` to its two little-endian bytes.
+//! By default the decoder emits **interleaved** S16 PCM in
+//! `Frame::Audio`: `data.len() == 1`, the single plane holding
+//! `samples_per_channel * channels * 2` little-endian `i16` bytes. The
+//! §4.6.11 [`pcm`](crate::pcm) output stage has already applied the
+//! §1.3 `NINT()` round-half-away-from-zero and the 16-bit saturation.
+//! The `sample_format` option ([`make_decoder`],
+//! [`AacDecoder::set_output_format`]) selects planar 16-bit, 32-bit
+//! integer, or `f32` / `f64` output; the float formats carry the
+//! synthesis filterbank's output before any rounding or clipping.
+//!
+//! Channel order: when the stream's speakers (Table 1.19, or the
+//! §8.5.2.2 `program_config_element()` assignment) form a named
+//! [`oxideav_core::ChannelLayout`], `output_params().channel_layout`
+//! names it and the channels are delivered in that layout's order;
+//! otherwise (the Table 1.19 configuration 7 centre-front 7.1, a PCE
+//! without a speaker assignment, a LOAS-carried stream) no layout is
+//! announced and the order is the canonical interleave of
+//! [`crate::channel_map`].
 //!
 //! ## Registration
 //!
@@ -115,6 +127,12 @@ pub const WAVE_FORMAT_MPEG_ADTS_AAC: u16 = 0x1601;
 /// `params.sample_rate` and `params.channels` otherwise only seed the
 /// advertised output description; the real per-frame sample rate and
 /// channel count come from the configuration actually decoded.
+///
+/// Options (`params.options`): `sbr_downsampled`, `sbr_low_power`
+/// (booleans, see [`AacDecoder::set_sbr_downsampled`] /
+/// [`AacDecoder::set_sbr_low_power`]) and `sample_format` — `s16`
+/// (default), `s16p`, `s32`, `s32p`, `f32`, `f32p`, `f64` or `f64p`
+/// (see [`AacDecoder::set_output_format`]). Other keys are ignored.
 pub fn make_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
     let mut sample_rate = params.sample_rate.unwrap_or(44_100);
     let mut channels = params.channels.unwrap_or(2);
@@ -143,12 +161,32 @@ pub fn make_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
         }
     }
 
+    // `{"sample_format": "f32"}` (or `s16p`, `s32`, `s32p`, `f32p`,
+    // `f64`, `f64p`) selects the layout of the delivered frames; the
+    // default stays interleaved S16.
+    let format = match params.options.get("sample_format") {
+        None | Some("s16") => SampleFormat::S16,
+        Some("s16p") => SampleFormat::S16P,
+        Some("s32") => SampleFormat::S32,
+        Some("s32p") => SampleFormat::S32P,
+        Some("f32") => SampleFormat::F32,
+        Some("f32p") => SampleFormat::F32P,
+        Some("f64") => SampleFormat::F64,
+        Some("f64p") => SampleFormat::F64P,
+        Some(other) => {
+            return Err(Error::invalid(format!(
+                "oxideav-aac decoder: option sample_format={other:?} is not one of                  s16, s16p, s32, s32p, f32, f32p, f64, f64p"
+            )));
+        }
+    };
+
     let mut out_params = CodecParameters::audio(CodecId::new(CODEC_ID_STR));
     out_params.sample_rate = Some(sample_rate);
     out_params.channels = Some(channels);
-    out_params.sample_format = Some(SampleFormat::S16);
+    out_params.sample_format = Some(format);
 
     let mut dec = AacDecoder::new(CodecId::new(CODEC_ID_STR), out_params);
+    dec.set_output_format(format)?;
     dec.asc = asc;
     dec.param_hint = (params.sample_rate, params.channels);
     // `{"sbr_downsampled": "true"}` selects the §4.6.18.4.3
@@ -217,8 +255,9 @@ pub struct AacDecoder {
     /// syncword). `None` until the first packet picks one; once set, every
     /// later packet is routed the same way.
     transport: Option<Transport>,
-    /// Decoded frames with their `(sample_rate, channels)` shape.
-    pending: VecDeque<(AudioFrame, (u32, u16))>,
+    /// Decoded frames with their `(sample_rate, channels)` shape and
+    /// the named speaker layout their channels are laid out in.
+    pending: VecDeque<(AudioFrame, (u32, u16), Option<oxideav_core::ChannelLayout>)>,
     eof: bool,
     /// Shape of the last frame `receive_frame` returned (kept across
     /// [`Decoder::reset`]: the event rule is relative to it).
@@ -246,6 +285,9 @@ pub struct AacDecoder {
     /// The caller-selected §4.6.18.8 low-power SBR mode, kept so
     /// [`Decoder::reset`] re-applies it to the fresh backends.
     sbr_low_power: bool,
+    /// The sample layout of the delivered frames
+    /// ([`Self::set_output_format`]).
+    format: SampleFormat,
 }
 
 /// The carrier syntax an [`AacDecoder`] auto-detects on its first packet.
@@ -293,7 +335,44 @@ impl AacDecoder {
             scalable: None,
             sbr_downsampled: false,
             sbr_low_power: false,
+            format: SampleFormat::S16,
         }
+    }
+
+    /// Select the sample layout of the delivered [`AudioFrame`]s
+    /// (default [`SampleFormat::S16`]): `S16` / `S16P` carry the
+    /// §4.6.11 output rounded and saturated to 16 bits; `F32` /
+    /// `F32P` / `F64` / `F64P` carry the synthesis filterbank's output
+    /// normalised to ±1.0 **before** that rounding (not clipped — a
+    /// decoded overshoot stays above 1.0); `S32` / `S32P` carry it
+    /// rounded and saturated to 32 bits. Planar layouts deliver one
+    /// plane per channel. Select before the first packet; also
+    /// reachable at construction via the `sample_format` codec option
+    /// ([`make_decoder`]). A LOAS-carried stream and the scalable
+    /// object types are synthesised to 16 bits first, so the wider
+    /// formats hold the 16-bit values there. Any other format is
+    /// [`Error::Unsupported`].
+    pub fn set_output_format(&mut self, format: SampleFormat) -> Result<()> {
+        if !matches!(
+            format,
+            SampleFormat::S16
+                | SampleFormat::S16P
+                | SampleFormat::S32
+                | SampleFormat::S32P
+                | SampleFormat::F32
+                | SampleFormat::F32P
+                | SampleFormat::F64
+                | SampleFormat::F64P
+        ) {
+            return Err(Error::unsupported(format!(
+                "oxideav-aac decoder: no output mapping for sample format {format:?}"
+            )));
+        }
+        self.format = format;
+        self.output.sample_format = Some(format);
+        self.stream
+            .set_float_pcm_capture(format != SampleFormat::S16 && format != SampleFormat::S16P);
+        Ok(())
     }
 
     /// Select the §4.6.18.4.3 downsampled SBR output mode on both
@@ -333,13 +412,53 @@ impl AacDecoder {
         self.output.channels = Some(channels);
     }
 
-    /// Convert one [`DecodedFrame`]'s interleaved `i16` PCM to an
-    /// interleaved-S16 [`AudioFrame`] (single plane, little-endian).
-    fn decoded_to_audio(decoded: &DecodedFrame, pts: Option<i64>) -> AudioFrame {
-        let mut bytes = Vec::with_capacity(decoded.pcm.len() * 2);
-        for &s in &decoded.pcm {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
+    /// Lay one [`DecodedFrame`] out as an [`AudioFrame`] in the
+    /// selected sample format. `float` is the frame before the 16-bit
+    /// rounding (normalised to ±1.0), when the decode path captured it.
+    fn decoded_to_audio(
+        format: SampleFormat,
+        decoded: &DecodedFrame,
+        float: Option<&[f64]>,
+        order: Option<&[usize]>,
+        pts: Option<i64>,
+    ) -> AudioFrame {
+        let channels = decoded.channels.max(1);
+        let total = decoded.pcm.len();
+        // Output sample `i` (time-major, channel-minor) in the decoded
+        // frame: output channel `c` is decoded channel `order[c]`.
+        let source = |i: usize| match order {
+            Some(order) => i - i % channels + order[i % channels],
+            None => i,
+        };
+        // A sample of the interleaved frame as a ±1.0 float.
+        let value = |i: usize| -> f64 {
+            match float {
+                Some(f) if f.len() == total => f[i],
+                _ => f64::from(decoded.pcm[i]) / 32_768.0,
+            }
+        };
+        let width = format.bytes_per_sample();
+        let put = |out: &mut Vec<u8>, i: usize| {
+            let i = source(i);
+            Self::put_sample(format, out, decoded.pcm[i], || value(i));
+        };
+        let data = if format.is_planar() {
+            (0..channels)
+                .map(|c| {
+                    let mut plane = Vec::with_capacity(total / channels * width);
+                    for i in (c..total).step_by(channels) {
+                        put(&mut plane, i);
+                    }
+                    plane
+                })
+                .collect()
+        } else {
+            let mut bytes = Vec::with_capacity(total * width);
+            for i in 0..total {
+                put(&mut bytes, i);
+            }
+            vec![bytes]
+        };
         AudioFrame {
             // Per-channel sample count from the interleaved buffer:
             // 1024 for the plain AAC path, 2048 for an SBR (HE-AAC)
@@ -348,13 +467,39 @@ impl AacDecoder {
             // samples.
             samples: decoded.pcm.len().checked_div(decoded.channels).unwrap_or(0) as u32,
             pts,
-            data: vec![bytes],
+            data,
+        }
+    }
+
+    /// One sample in `format`: `rounded` is the 16-bit value, `value`
+    /// the ±1.0 float before rounding.
+    fn put_sample(format: SampleFormat, out: &mut Vec<u8>, rounded: i16, value: impl Fn() -> f64) {
+        match format {
+            SampleFormat::S16 | SampleFormat::S16P => {
+                out.extend_from_slice(&rounded.to_le_bytes());
+            }
+            SampleFormat::S32 | SampleFormat::S32P => {
+                // NINT() then saturation, as the 16-bit stage does.
+                let v = (value() * 2_147_483_648.0).round();
+                out.extend_from_slice(&(v as i32).to_le_bytes());
+            }
+            SampleFormat::F32 | SampleFormat::F32P => {
+                out.extend_from_slice(&(value() as f32).to_le_bytes());
+            }
+            _ => out.extend_from_slice(&value().to_le_bytes()),
         }
     }
 
     /// Queue a decoded frame's PCM and refresh the advertised output
     /// params; a fill-only frame (`channels == 0`) produces no audio.
-    fn queue_decoded(&mut self, decoded: &DecodedFrame, pts: Option<i64>) -> bool {
+    /// `from_stream` says the frame came out of `self.stream`, whose
+    /// float view (when capture is on) is this frame's.
+    fn queue_decoded(
+        &mut self,
+        decoded: &DecodedFrame,
+        pts: Option<i64>,
+        from_stream: bool,
+    ) -> bool {
         if decoded.channels > 0 {
             let shape = (decoded.sample_rate, decoded.channels as u16);
             // Up to the first returned frame the answer may be refined
@@ -364,8 +509,34 @@ impl AacDecoder {
                 self.set_output_shape(shape);
                 self.shape_resolved = true;
             }
-            self.pending
-                .push_back((Self::decoded_to_audio(decoded, pts), shape));
+            let float = if from_stream {
+                self.stream.last_pcm_f64()
+            } else {
+                None
+            };
+            // A speaker set with a name is delivered in that layout's
+            // channel order and announced; anything else keeps the
+            // decoder's own order and announces no layout.
+            let named = if from_stream {
+                self.stream
+                    .speaker_positions()
+                    .filter(|p| p.len() == decoded.channels)
+                    .and_then(crate::channel_map::named_layout)
+            } else {
+                None
+            };
+            let (layout, order) = match &named {
+                Some((layout, order)) => (Some(*layout), Some(order.as_slice())),
+                None => (None, None),
+            };
+            if self.returned_shape.is_none() {
+                self.output.channel_layout = layout;
+            }
+            self.pending.push_back((
+                Self::decoded_to_audio(self.format, decoded, float, order, pts),
+                shape,
+                layout,
+            ));
             true
         } else {
             false
@@ -393,7 +564,7 @@ impl AacDecoder {
                 .stream
                 .decode_adts_frame(&data[pos..pos + frame_len])
                 .map_err(|e| Error::other(format!("oxideav-aac: decode_adts_frame: {e}")))?;
-            produced_any |= self.queue_decoded(&decoded, pts);
+            produced_any |= self.queue_decoded(&decoded, pts, true);
             pos += frame_len;
         }
 
@@ -417,7 +588,8 @@ impl AacDecoder {
                 ));
             }
         };
-        let decoded = if asc.aot == 6 || asc.aot == 20 {
+        let scalable = asc.aot == 6 || asc.aot == 20;
+        let decoded = if scalable {
             if self.scalable.is_none() {
                 let cfg = crate::scalable::ScalableConfig::from_layer_ascs(&[asc])
                     .map_err(|e| Error::invalid(format!("oxideav-aac: scalable config: {e}")))?;
@@ -432,7 +604,7 @@ impl AacDecoder {
             crate::latm::decode_access_unit(&mut self.stream, asc, data)
         }
         .map_err(|e| Error::invalid(format!("oxideav-aac: decode access unit: {e}")))?;
-        self.queue_decoded(&decoded, pts);
+        self.queue_decoded(&decoded, pts, !scalable);
         Ok(())
     }
 
@@ -510,7 +682,7 @@ impl AacDecoder {
             .map_err(|e| Error::other(format!("oxideav-aac: loas decode: {e}")))?;
         let mut produced_any = false;
         for decoded in &decoded_frames {
-            produced_any |= self.queue_decoded(decoded, pts);
+            produced_any |= self.queue_decoded(decoded, pts, false);
         }
         if !produced_any && decoded_frames.is_empty() {
             return Err(Error::other(
@@ -556,7 +728,7 @@ impl Decoder for AacDecoder {
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
-        if let Some(&(_, shape)) = self.pending.front() {
+        if let Some(&(_, shape, layout)) = self.pending.front() {
             if let Some(prev) = self.returned_shape
                 && prev != shape
             {
@@ -564,13 +736,15 @@ impl Decoder for AacDecoder {
                 // frame of the new shape; the answer and the counter
                 // move with it.
                 self.set_output_shape(shape);
+                self.output.channel_layout = layout;
                 self.generation = self.generation.wrapping_add(1);
                 self.returned_shape = Some(shape);
                 return Ok(Frame::StreamParams(Box::new(self.output.clone())));
             }
             self.set_output_shape(shape);
+            self.output.channel_layout = layout;
             self.returned_shape = Some(shape);
-            let (audio, _) = self.pending.pop_front().expect("front checked");
+            let (audio, _, _) = self.pending.pop_front().expect("front checked");
             return Ok(Frame::Audio(audio));
         }
         if self.eof {
@@ -594,6 +768,9 @@ impl Decoder for AacDecoder {
         self.loas.set_sbr_downsampled(self.sbr_downsampled);
         self.stream.set_sbr_low_power(self.sbr_low_power);
         self.loas.set_sbr_low_power(self.sbr_low_power);
+        self.stream.set_float_pcm_capture(
+            self.format != SampleFormat::S16 && self.format != SampleFormat::S16P,
+        );
         self.transport = None;
         self.scalable = None;
         self.pending.clear();

@@ -219,6 +219,80 @@ pub(crate) fn canonical_rank(pos: ChannelPosition) -> Option<usize> {
     })
 }
 
+/// The speakers behind a decoded frame's `channels` output channels,
+/// in the order the decoder interleaves them (ascending canonical
+/// rank), for a default `channelConfiguration` or — for `0` — the
+/// active `program_config_element()`.
+///
+/// A mono configuration rendered to two channels (§8.6.4 parametric
+/// stereo) is the stereo pair. `None` when the configuration names no
+/// speakers, the PCE has no assignment, or the channel count is not
+/// the configuration's.
+#[must_use]
+pub fn output_positions(
+    channel_configuration: u8,
+    pce: Option<&Pce>,
+    channels: usize,
+) -> Option<Vec<ChannelPosition>> {
+    let mut positions: Vec<ChannelPosition> = match channel_configuration {
+        0 => pce_speaker_assignment(pce?)?
+            .into_iter()
+            .flat_map(|(_, _, p)| p)
+            .collect(),
+        cfg => element_speaker_order(cfg)?.to_vec(),
+    };
+    if positions.len() == 1 && channels == 2 {
+        return Some(vec![
+            ChannelPosition::FrontLeft,
+            ChannelPosition::FrontRight,
+        ]);
+    }
+    if positions.len() != channels {
+        return None;
+    }
+    let mut ranked = Vec::with_capacity(positions.len());
+    for p in positions.drain(..) {
+        ranked.push((canonical_rank(p)?, p));
+    }
+    ranked.sort_by_key(|&(r, _)| r);
+    Some(ranked.into_iter().map(|(_, p)| p).collect())
+}
+
+/// The named [`ChannelLayout`] made of exactly the speakers in
+/// `positions`, with the permutation that takes channels from the
+/// given order into the layout's own
+/// ([`ChannelLayout::positions`]): layout channel `i` is input
+/// channel `perm[i]`.
+#[must_use]
+pub fn named_layout(positions: &[ChannelPosition]) -> Option<(ChannelLayout, Vec<usize>)> {
+    const NAMED: [ChannelLayout; 13] = [
+        ChannelLayout::Mono,
+        ChannelLayout::Stereo,
+        ChannelLayout::Stereo21,
+        ChannelLayout::Surround30,
+        ChannelLayout::Quad,
+        ChannelLayout::Surround40,
+        ChannelLayout::Surround41,
+        ChannelLayout::Surround50,
+        ChannelLayout::Surround51,
+        ChannelLayout::Surround60,
+        ChannelLayout::Surround61,
+        ChannelLayout::Surround70,
+        ChannelLayout::Surround71,
+    ];
+    NAMED.into_iter().find_map(|layout| {
+        let want = layout.positions();
+        if want.len() != positions.len() {
+            return None;
+        }
+        let perm: Option<Vec<usize>> = want
+            .iter()
+            .map(|w| positions.iter().position(|p| p == w))
+            .collect();
+        perm.map(|perm| (layout, perm))
+    })
+}
+
 /// One PCE-addressed element with its speaker assignment: the
 /// `(kind, instance tag)` reference and the position(s) its decoded
 /// channel(s) feed, in the element's own channel order (`[left,

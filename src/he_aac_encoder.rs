@@ -106,6 +106,13 @@ pub const FIR_DELAY: usize = (FIR_TAPS - 1) / 2;
 #[doc(hidden)]
 pub const QMF_PAIR_DELAY: usize = 576;
 
+/// Delay of the SBR decoder's own signal path — the 32-band analysis
+/// and 64-band synthesis QMF pair plus the §4.6.18.4 buffer of
+/// `T_HF_ADJ` time slots — in output-rate samples, measured through
+/// this crate's decoder.
+#[doc(hidden)]
+pub const SBR_DECODER_DELAY: usize = 962;
+
 /// Extra delay on the PS downmix so that `FIR_DELAY + QMF_PAIR_DELAY
 /// + PS_MONO_PAD` is a whole number of QMF columns.
 #[doc(hidden)]
@@ -570,6 +577,39 @@ impl HeAacEncoder {
     /// signalling).
     pub fn set_raw(&mut self, raw: bool) {
         self.core.set_raw(raw);
+    }
+
+    /// Samples (per channel, at the output rate) by which the decoded
+    /// stream lags the input — the priming a player trims for gapless
+    /// playback: the core's one-frame analysis delay, the downsampler,
+    /// the SBR decoder's filterbank delay and, for HE-AAC v2, the
+    /// stereo analysis alignment. 3042 for HE-AAC v1, 3650 for v2.
+    #[must_use]
+    pub fn priming_samples(&self) -> usize {
+        let v1 = HE_FRAME_LEN + FIR_DELAY + SBR_DECODER_DELAY;
+        if self.config.parametric_stereo {
+            v1 + QMF_PAIR_DELAY + PS_MONO_PAD
+        } else {
+            v1
+        }
+    }
+
+    /// Enable / disable §4.6.9 TNS in the AAC LC core; see
+    /// [`StreamEncoder::set_tns`].
+    pub fn set_tns(&mut self, enabled: bool) {
+        self.core.set_tns(enabled);
+    }
+
+    /// Enable / disable §4.6.13 PNS in the AAC LC core; see
+    /// [`StreamEncoder::set_pns`].
+    pub fn set_pns(&mut self, enabled: bool) {
+        self.core.set_pns(enabled);
+    }
+
+    /// Enable / disable §4.6.8.2 intensity stereo in the AAC LC core
+    /// pair; see [`StreamEncoder::set_intensity_stereo`].
+    pub fn set_intensity_stereo(&mut self, enabled: bool) {
+        self.core.set_intensity_stereo(enabled);
     }
 
     /// Change the target total bitrate from the next frame on. The SBR

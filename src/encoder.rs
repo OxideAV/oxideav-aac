@@ -890,6 +890,15 @@ impl StreamEncoder {
         self.family.frame_len()
     }
 
+    /// Samples (per channel) by which the decoded stream lags the
+    /// input — the priming a player trims for gapless playback: one
+    /// frame, the overlap of the analysis window (AAC LC and ER AAC
+    /// LD; the ELD filterbank's delay is not reported here).
+    #[must_use]
+    pub fn priming_samples(&self) -> usize {
+        self.frame_len()
+    }
+
     /// The §1.6.2.1 `AudioSpecificConfig` describing this encoder's
     /// access units: AOT 2 (AAC LC), the sampling-frequency index,
     /// the `channelConfiguration` (with the `program_config_element()`
