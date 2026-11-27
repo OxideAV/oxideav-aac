@@ -86,6 +86,84 @@ ISO-copyright bitstreams are never committed). Measured state:
   prefix (upsampling-only state) and the whole-payload coverage
   region (`bs_fill_bits` included).
 
+### Through the registry: sample formats, options, carriage
+
+`register()` installs the decoder and the encoders under id `"aac"`;
+`make_decoder` / `make_encoder` / `make_he_aac_encoder` /
+`make_he_aac_v2_encoder` are the same factories called directly.
+
+**Encoder input.** `CodecParameters::sample_format` names the layout of
+the frames handed to `send_frame`; every `SampleFormat` is accepted,
+interleaved (`U8`, `S8`, `S16`, `S24`, `S32`, `F32`, `F64`) or planar
+with one plane per channel (`U8P`, `S16P`, `S32P`, `F32P`, `F64P`), by
+every encoder (AAC LC at 1024 and 960 lines, HE-AAC v1 and v2, every
+channel layout). Unset means interleaved `S16`. Float and 24- / 32-bit
+samples reach the filterbank at their own resolution; a NaN is coded as
+silence and values beyond full scale clip to it. A named
+`channel_layout` fixes the channel order of the frames.
+
+```rust
+use oxideav_core::{AudioFrame, CodecId, CodecParameters, Frame, SampleFormat};
+
+let mut p = CodecParameters::audio(CodecId::new("aac"));
+p.sample_rate = Some(48_000);
+p.channels = Some(2);
+p.sample_format = Some(SampleFormat::F32P); // one f32 plane per channel
+p.bit_rate = Some(128_000);
+p.options = p.options.set("transport", "raw"); // bare access units for MP4 / Matroska
+let mut enc = oxideav_aac::codec_encoder::make_encoder(&p)?;
+let asc = enc.output_params().extradata.clone(); // the AudioSpecificConfig (esds / CodecPrivate)
+let (left, right) = (vec![0.0f32; 4096], vec![0.0f32; 4096]);
+let plane = |x: &[f32]| x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+enc.send_frame(&Frame::Audio(AudioFrame {
+    samples: 4096,
+    pts: None,
+    data: vec![plane(&left), plane(&right)],
+}))?;
+enc.flush()?;
+while let Ok(packet) = enc.receive_packet() {
+    // packet.pts / dts / duration count samples; every packet is a key frame
+}
+```
+
+**Encoder options** (`params.options`, bare or `aac.`-prefixed):
+
+| key | values | meaning |
+|-----|--------|---------|
+| `profile` | `lc` (default), `he`, `he_v2` | AAC LC, HE-AAC v1 (SBR), HE-AAC v2 (SBR + PS); an SBR / PS-signalling extradata ASC selects the same |
+| `frame_length` | `1024` (default), `960` | §4.5.1.1 frame length (AAC LC; 960 implies `transport=raw`) |
+| `transport` | `adts` (default), `raw` | ADTS frames, or bare access units configured by `output_params().extradata` |
+| `sbr_signalling` | `backward_compatible` (default), `hierarchical`, `implicit` | the form of an HE-AAC stream's advertised ASC (§1.6.5) |
+| `tns`, `pns`, `intensity_stereo` | bool | tool switches (TNS on, the others off by default) |
+| `bandwidth` | Hz | coded bandwidth of the AAC LC encoder |
+
+A key in another component's namespace (`mp4.*`, `mkv.*`, `avi.*`, … —
+a pipeline forwards container track records) is ignored; an unknown
+bare or `aac.` key, or a malformed value, is an error.
+
+**Packets and gapless data.** `pts` / `dts` / `duration` count samples
+in a `1 / sample_rate` time base (1024 or 960 per packet for AAC LC,
+2048 output-rate samples for HE-AAC); every packet is a key frame. The
+decoded stream is the input delayed by the encoder's priming —
+`StreamEncoder::priming_samples()` (one frame: 1024 / 960) or
+`HeAacEncoder::priming_samples()` (3042 for HE-AAC v1, 3650 for v2) —
+and `flush` emits as many trailing packets as it takes to carry the
+last input sample out, so samples `priming .. priming + n` of the
+decode are the `n` samples that went in (`tests/registry_formats.rs`
+pins the lag to the sample).
+
+**Decoder.** Packets are ADTS frames, LOAS sync frames, or — with an
+`AudioSpecificConfig` in `extradata`, as MP4 and Matroska carry it —
+bare access units, for every object type the crate decodes (AAC LC /
+Main / LTP / SSR, HE-AAC v1 / v2 with explicit or implicit signalling,
+ER AAC LC / LTP / LD / ELD, scalable). Options: `sample_format` (`s16`
+default, `s16p`, `s32`, `s32p`, `f32`, `f32p`, `f64`, `f64p` — the float
+formats carry the synthesis output before 16-bit rounding, unclipped),
+`sbr_downsampled`, `sbr_low_power`, `sine_before_first_block`.
+`output_params().channel_layout` names the speaker layout whenever the
+Table 1.19 configuration or the `program_config_element()` describes a
+named one, and the channels are delivered in that layout's order.
+
 ### Runtime decoder output shape
 
 `Decoder::output_params()` answers the sample rate / channel count of
@@ -1378,13 +1456,26 @@ component still open (see below):
 
 ## Not yet supported
 
-- **ER RVLC category order.** §4.5.2.4.2 also moves the category-2
-  `rvlc_cod_sf` / `rvlc_esc_sf` codewords of an RVLC
-  `scale_factor_data()` behind the stream's category-1 run (with the
-  9-bit first-noise `dpcm_noise_nrg` staying in category 1); the RVLC
-  branch is still read in syntax order. No black-box encoder available
-  here emits RVLC, so that rewire waits for an oracle (the ISO/IEC
-  14496-26 `er_*` RVLC vectors).
+- **Low-delay SBR.** An ER AAC ELD stream with `ldSbrPresentFlag`
+  decodes as its core only, at the core rate: the
+  `er_low_delay_sbr_block()` and the §4.6.19 low-delay filterbanks are
+  not implemented (3 of 3 such black-box streams differ from the
+  reference decode for that reason).
+- **MPEG-2 ADTS implicit channel mapping.** A `channel_configuration
+  == 0` stream of an MPEG-2 ADTS (`ID = 1`) without any
+  `program_config_element()` is emitted in bitstream element order;
+  the ISO/IEC 13818-7 §8.5.2.3 implicit speaker rule is not applied.
+- **First block's left window half.** §4.6.11.3.2 gives it the block's
+  own `window_shape`; the black-box decoders measured here give it the
+  sine shape. The default follows the standard, so the first frame of
+  a stream whose first block is KBD-shaped — encoder priming, unless
+  the signal starts at once — differs from theirs
+  (`sine_before_first_block` selects their result).
+- **ER RVLC against an outside stream.** The RVLC `scale_factor_data()`
+  is read and written in error-sensitivity-category order
+  (§4.5.2.4.1 / §4.5.2.4.2) from the standard's text alone; no encoder
+  available here emits RVLC, so the reading is pinned only by this
+  crate's own writer.
 - Encoder-side tool remainders — the end-to-end AAC-LC encoder (see
   `encoder` below) covers block switching with §4.5.2.3.4 short-frame
   grouping, M/S on both frame shapes, the scalefactor/quantizer rate

@@ -510,7 +510,56 @@ impl HeAacEncoder {
     /// Errors with [`Error::EncoderInvalidConfig`] when the rate has no
     /// half-rate ADTS core / SBR table, the channel count is not 1 or
     /// 2 (exactly 2 under `parametric_stereo`), or the bitrate is 0.
+    ///
+    /// The SBR crossover follows the bitrate unless the configuration
+    /// fixes it. Where that default leaves too narrow an SBR range for
+    /// the §4.6.18.3.2 band tables (a high rate per channel at a 64 kHz
+    /// or higher output rate), it is lowered until the stream the
+    /// encoder writes is one a decoder accepts.
     pub fn new(config: HeAacConfig) -> Result<Self> {
+        if config.crossover_hz.is_some() {
+            return Self::build(config);
+        }
+        let floor = 0.09 * f64::from(config.sample_rate);
+        let mut crossover = config.crossover();
+        loop {
+            let mut attempt = config;
+            attempt.crossover_hz = Some(crossover);
+            let refused = match Self::build(attempt) {
+                Ok(mut enc) if enc.writes_a_decodable_stream() => {
+                    // The configuration reads as the caller wrote it.
+                    enc.config.crossover_hz = None;
+                    return Ok(enc);
+                }
+                Ok(_) => Error::SbrFreqBandInvalid,
+                Err(e @ (Error::SbrFreqBandInvalid | Error::EncoderInvalidConfig)) => e,
+                Err(e) => return Err(e),
+            };
+            if crossover <= floor {
+                return Err(refused);
+            }
+            crossover = (crossover * 0.94).max(floor);
+        }
+    }
+
+    /// Whether a decoder derives valid SBR band tables from this
+    /// encoder's header: one silent frame through the crate's decoder.
+    fn writes_a_decodable_stream(&self) -> bool {
+        let mut probe = self.clone();
+        let silence = vec![0i16; HE_FRAME_LEN * usize::from(self.config.channels)];
+        let Ok(mut stream) = probe.encode_frame(&silence) else {
+            return false;
+        };
+        match probe.encode_frame(&silence) {
+            Ok(second) => stream.extend_from_slice(&second),
+            Err(_) => return false,
+        }
+        crate::decode::StreamDecoder::new()
+            .decode_all(&stream)
+            .is_ok()
+    }
+
+    fn build(config: HeAacConfig) -> Result<Self> {
         if !(1..=2).contains(&config.channels) || config.bitrate == 0 {
             return Err(Error::EncoderInvalidConfig);
         }

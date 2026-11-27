@@ -606,6 +606,10 @@ fn pce_layout(positions: &[ChannelPosition]) -> Result<PceLayout> {
 /// element may be non-zero.
 const LFE_MAX_LINES: usize = 12;
 
+/// §4.5.3.1: the minimum decoder input buffer, in bits per channel of
+/// the single-channel and channel-pair elements.
+const DECODER_INPUT_BUFFER_BITS: usize = 6144;
+
 /// A streaming AAC-LC encoder producing one ADTS frame per
 /// 1024-sample input hop.
 ///
@@ -1393,12 +1397,18 @@ impl StreamEncoder {
             .filter(|f| !f.is_empty())
             .map(|f| f.len() + if f.len() >= 15 { 2 } else { 1 })
             .sum();
+        // §4.5.3.1: a decoder's input buffer holds 6144 bits per
+        // channel of the SCEs and CPEs — LFEs, fill elements and the
+        // headers come out of the same total — so no frame may be
+        // larger, whatever the bitrate asks for (48 kbit/s per channel
+        // at 8 kHz, 288 kbit/s at 48 kHz).
+        let header = if bare { 0 } else { ADTS_HEADER_BYTES_NO_CRC };
+        let full_range = self.lfe_slot.iter().filter(|lfe| !**lfe).count().max(1);
+        let buffer_bytes = (DECODER_INPUT_BUFFER_BITS / 8) * full_range;
         let budget = self
             .config
-            .frame_budget_bytes(
-                geom.frame_len(),
-                if bare { 0 } else { ADTS_HEADER_BYTES_NO_CRC },
-            )
+            .frame_budget_bytes(geom.frame_len(), header)
+            .min(buffer_bytes - header)
             .max(fill_bytes + 16);
         // The frame's loudest full-range coefficient anchors every
         // full-range channel's masking spread (see

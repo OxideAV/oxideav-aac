@@ -54,6 +54,19 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
   gapless priming. `HeAacEncoder::set_tns` / `set_pns` /
   `set_intensity_stereo` reach the core encoder's tool switches.
 
+### Changed
+
+- Speed, output unchanged (`cargo bench --bench codec` prints stream
+  and PCM hashes; 10 s of a music-like signal, one core): AAC LC decode
+  2.0–2.5× (stereo 192 → 389× real time, 5.1 58 → 134×), HE-AAC decode
+  1.9× (stereo 109 → 202×, v2 122 → 214×), AAC LC encode 2.2× (stereo
+  34 → 76×, 5.1 13.5 → 30×), HE-AAC encode 1.9× (stereo 49 → 92×). The
+  spectrum Huffman books decode through lookup tables instead of a
+  bit-by-bit search of every row; the SBR QMF modulation sums run as
+  side-by-side accumulators; the encoder's section search takes run
+  costs from running totals and prices a band only under books that
+  can carry it.
+
 ### Fixed
 
 - The registry HE-AAC encoders stopped one frame short: `flush` emitted
@@ -97,6 +110,18 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
   held and come out in the final order once the element is known
   ("an MPEG-4 ADTS decoder should not generate any output until it
   received a program_config_element()", ISO/IEC 14496-3 §1.A.3.2.1).
+- The encoder wrote frames larger than a decoder's input buffer when
+  the bitrate asked for more than 6144 bits per channel and frame
+  (§4.5.3.1: 48 kbit/s per channel at 8 kHz, 288 kbit/s at 48 kHz) — the
+  default 64 kbit/s per channel already did at 8 and 11.025 kHz, and a
+  black-box decoder refused such streams. The frame budget is capped at
+  the buffer size (LFE channels draw on the same total).
+- `HeAacEncoder::new` at a high rate per channel and a 64 kHz or higher
+  output rate (64 kHz mono at 48 kbit/s, 96 kHz mono at 48 kbit/s) chose
+  a crossover that left the SBR range too narrow: the constructor
+  failed, or built an encoder whose streams no decoder — this crate's
+  included — accepted. The bitrate-derived crossover is lowered until
+  the stream decodes.
 - ER channel streams with RVLC scalefactors
   (`aacScalefactorDataResilienceFlag`) are read and written in
   error-sensitivity-category order (ISO/IEC 14496-3 §4.5.2.4.1 /

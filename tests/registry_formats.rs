@@ -1009,3 +1009,78 @@ fn priming_is_exact_and_the_tail_is_complete() {
         }
     }
 }
+
+/// §4.5.3.1: no frame is larger than the decoder's input buffer —
+/// 6144 bits per channel of the single-channel and channel-pair
+/// elements (the LFE draws on the same total) — however high the
+/// bitrate asked for.
+#[test]
+fn frames_fit_the_decoder_input_buffer() {
+    for (rate, ch, full_range) in [
+        (8_000u32, 1u16, 1usize),
+        (8_000, 2, 2),
+        (11_025, 6, 5),
+        (16_000, 2, 2),
+    ] {
+        let c = usize::from(ch);
+        let mut p = params(rate, ch, Some(SampleFormat::F32));
+        // Far above what the buffer allows at these rates.
+        p.bit_rate = Some(256_000 * u64::from(ch));
+        // Full-scale noise: as many bits as the encoder is allowed.
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let x: Vec<f64> = (0..rate as usize * c)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+            })
+            .collect();
+        let enc = make_encoder(&p).unwrap();
+        let out = enc.output_params().clone();
+        let pkts = encode(enc, SampleFormat::F32, c, &x);
+        let limit = 6144 / 8 * full_range;
+        let largest = pkts.iter().map(|p| p.data.len()).max().unwrap();
+        assert!(
+            largest <= limit,
+            "{rate} Hz {ch} ch: {largest} > {limit} bytes"
+        );
+        // The cap is what binds here: the frames come close to it.
+        assert!(
+            largest * 10 >= limit * 8,
+            "{rate} Hz {ch} ch: {largest} of {limit}"
+        );
+        let (dec, frames) = decode_f64(&out, &pkts);
+        assert_eq!(frames, pkts.len());
+        assert!(dec.iter().any(|v| v.abs() > 0.1));
+    }
+}
+
+/// HE-AAC at output rates and bitrates where the bitrate-derived
+/// crossover would leave too narrow an SBR range: the encoder lowers
+/// it, and what it writes decodes.
+#[test]
+fn he_aac_at_high_rates_writes_decodable_streams() {
+    for (rate, ch, bitrate) in [
+        (64_000u32, 1u16, 48_000u64),
+        (64_000, 2, 96_000),
+        (88_200, 1, 48_000),
+        (96_000, 1, 48_000),
+        (96_000, 2, 128_000),
+        (96_000, 1, 96_000),
+    ] {
+        let c = usize::from(ch);
+        let mut p = params(rate, ch, Some(SampleFormat::F32));
+        p.bit_rate = Some(bitrate);
+        p.options = p.options.set("profile", "he");
+        let enc = make_encoder(&p).unwrap_or_else(|e| panic!("{rate} {ch} {bitrate}: {e}"));
+        let out = enc.output_params().clone();
+        let x = signal(rate, c, 5 * 2048);
+        let pkts = encode(enc, SampleFormat::F32, c, &x);
+        let (dec, frames) = decode_f64(&out, &pkts);
+        assert_eq!(frames, pkts.len(), "{rate} {ch} {bitrate}");
+        assert_eq!(dec.len(), pkts.len() * 2048 * c);
+        let (snr, _) = snr_db(&x, &dec, c, 3042..=3042, None);
+        assert!(snr > 15.0, "{rate} {ch} {bitrate}: {snr:.1} dB");
+    }
+}
