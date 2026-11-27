@@ -286,6 +286,73 @@ pub const QMF_WINDOW: [f64; 640] = [
     -0.0004875227, -0.0004947518, -0.0005617692, -0.000552528,
 ];
 
+/// The modulation matrix of a bank as two planes laid out `[n][k]`
+/// (`inner` values of `k` per `n`), so a sum over `n` for every `k`
+/// runs as independent accumulators side by side: each output still
+/// adds its terms in ascending `n`, exactly as the per-output loop
+/// did, but the `inner` sums advance together.
+#[derive(Debug, Clone)]
+struct Modulation {
+    re: Vec<f64>,
+    im: Vec<f64>,
+    inner: usize,
+}
+
+impl Modulation {
+    /// `value(n, k)` for `n < outer`, `k < inner`.
+    fn new(outer: usize, inner: usize, value: impl Fn(usize, usize) -> Complex) -> Self {
+        let mut re = Vec::with_capacity(outer * inner);
+        let mut im = Vec::with_capacity(outer * inner);
+        for n in 0..outer {
+            for k in 0..inner {
+                let c = value(n, k);
+                re.push(c.re);
+                im.push(c.im);
+            }
+        }
+        Modulation { re, im, inner }
+    }
+
+    /// `out[k] = Σ_n value(n, k) · u[n]` (terms added in ascending
+    /// `n`).
+    #[inline]
+    fn analyse(&self, u: &[f64], out_re: &mut [f64], out_im: &mut [f64]) {
+        let k_len = self.inner;
+        let (out_re, out_im) = (&mut out_re[..k_len], &mut out_im[..k_len]);
+        out_re.fill(0.0);
+        out_im.fill(0.0);
+        for ((&un, re), im) in u
+            .iter()
+            .zip(self.re.chunks_exact(k_len))
+            .zip(self.im.chunks_exact(k_len))
+        {
+            for k in 0..k_len {
+                out_re[k] += re[k] * un;
+                out_im[k] += im[k] * un;
+            }
+        }
+    }
+
+    /// `v[k] = Σ_n Re(x[n] · value(n, k))` (terms added in ascending
+    /// `n`).
+    #[inline]
+    fn synthesise(&self, x: &[Complex], v: &mut [f64]) {
+        let k_len = self.inner;
+        let v = &mut v[..k_len];
+        v.fill(0.0);
+        for ((x, re), im) in x
+            .iter()
+            .zip(self.re.chunks_exact(k_len))
+            .zip(self.im.chunks_exact(k_len))
+        {
+            let (xr, xi) = (x.re, x.im);
+            for k in 0..k_len {
+                v[k] += xr * re[k] - xi * im[k];
+            }
+        }
+    }
+}
+
 /// §4.6.18.4.1 / Figure 4.42 — the 32-band complex analysis QMF bank.
 ///
 /// One instance carries the 320-sample input history `x` of one
@@ -297,8 +364,8 @@ pub struct AnalysisQmf {
     /// The Figure 4.42 input history; a higher index is an older sample.
     x: Vec<f64>,
     /// Precomputed modulation matrix
-    /// `2·exp(i·π/64·(k + 0.5)·(2n − 0.5))`, row-major `[k][n]`.
-    m: Vec<Complex>,
+    /// `2·exp(i·π/64·(k + 0.5)·(2n − 0.5))`.
+    m: Modulation,
 }
 
 impl Default for AnalysisQmf {
@@ -311,13 +378,10 @@ impl AnalysisQmf {
     /// A fresh analysis bank with an all-zero history.
     #[must_use]
     pub fn new() -> Self {
-        let mut m = Vec::with_capacity(32 * 64);
-        for k in 0..32 {
-            for n in 0..64 {
-                let arg = core::f64::consts::PI / 64.0 * (k as f64 + 0.5) * (2.0 * n as f64 - 0.5);
-                m.push(Complex::new(2.0 * arg.cos(), 2.0 * arg.sin()));
-            }
-        }
+        let m = Modulation::new(64, 32, |n, k| {
+            let arg = core::f64::consts::PI / 64.0 * (k as f64 + 0.5) * (2.0 * n as f64 - 0.5);
+            Complex::new(2.0 * arg.cos(), 2.0 * arg.sin())
+        });
         AnalysisQmf {
             x: vec![0.0; 320],
             m,
@@ -350,14 +414,11 @@ impl AnalysisQmf {
             *un = acc;
         }
         // W[k] = Σ_n u[n] · 2·exp(i·π/64·(k + 0.5)(2n − 0.5)).
+        let (mut re, mut im) = ([0.0f64; 32], [0.0f64; 32]);
+        self.m.analyse(&u, &mut re, &mut im);
         let mut w = [Complex::default(); 32];
-        for (k, wk) in w.iter_mut().enumerate() {
-            let row = &self.m[k * 64..(k + 1) * 64];
-            let mut acc = Complex::default();
-            for (n, cell) in row.iter().enumerate() {
-                acc += *cell * u[n];
-            }
-            *wk = acc;
+        for ((wk, &r), &i) in w.iter_mut().zip(&re).zip(&im) {
+            *wk = Complex::new(r, i);
         }
         Ok(w)
     }
@@ -382,8 +443,8 @@ pub struct EncoderAnalysisQmf {
     /// index is an older sample).
     x: Vec<f64>,
     /// Precomputed modulation matrix
-    /// `exp(i·π/128·(k + 0.5)·(2n + 1))`, row-major `[k][n]`.
-    m: Vec<Complex>,
+    /// `exp(i·π/128·(k + 0.5)·(2n + 1))`.
+    m: Modulation,
 }
 
 impl Default for EncoderAnalysisQmf {
@@ -396,13 +457,10 @@ impl EncoderAnalysisQmf {
     /// A fresh 64-band analysis bank with an all-zero history.
     #[must_use]
     pub fn new() -> Self {
-        let mut m = Vec::with_capacity(64 * 128);
-        for k in 0..64 {
-            for n in 0..128 {
-                let arg = core::f64::consts::PI / 128.0 * (k as f64 + 0.5) * (2.0 * n as f64 + 1.0);
-                m.push(Complex::new(arg.cos(), arg.sin()));
-            }
-        }
+        let m = Modulation::new(128, 64, |n, k| {
+            let arg = core::f64::consts::PI / 128.0 * (k as f64 + 0.5) * (2.0 * n as f64 + 1.0);
+            Complex::new(arg.cos(), arg.sin())
+        });
         EncoderAnalysisQmf {
             x: vec![0.0; 640],
             m,
@@ -433,14 +491,11 @@ impl EncoderAnalysisQmf {
             *un = acc;
         }
         // X[k] = Σ_n u[n] · exp(i·π/128·(k + 0.5)(2n + 1)).
+        let (mut re, mut im) = ([0.0f64; 64], [0.0f64; 64]);
+        self.m.analyse(&u, &mut re, &mut im);
         let mut out = [Complex::default(); 64];
-        for (k, xk) in out.iter_mut().enumerate() {
-            let row = &self.m[k * 128..(k + 1) * 128];
-            let mut acc = Complex::default();
-            for (n, cell) in row.iter().enumerate() {
-                acc += *cell * u[n];
-            }
-            *xk = acc;
+        for ((xk, &r), &i) in out.iter_mut().zip(&re).zip(&im) {
+            *xk = Complex::new(r, i);
         }
         Ok(out)
     }
@@ -452,9 +507,8 @@ impl EncoderAnalysisQmf {
 pub struct SynthesisQmf {
     /// The Figure 4.43 synthesis history `v`.
     v: Vec<f64>,
-    /// Precomputed `exp(i·π/128·(k + 0.5)·(2n − 255)) / 64`, row-major
-    /// `[n][k]` (transposed for the inner sum over `k`).
-    n_mat: Vec<Complex>,
+    /// Precomputed `exp(i·π/128·(k + 0.5)·(2n − 255)) / 64`.
+    n_mat: Modulation,
 }
 
 impl Default for SynthesisQmf {
@@ -467,14 +521,10 @@ impl SynthesisQmf {
     /// A fresh synthesis bank with an all-zero history.
     #[must_use]
     pub fn new() -> Self {
-        let mut n_mat = Vec::with_capacity(128 * 64);
-        for n in 0..128 {
-            for k in 0..64 {
-                let arg =
-                    core::f64::consts::PI / 128.0 * (k as f64 + 0.5) * (2.0 * n as f64 - 255.0);
-                n_mat.push(Complex::new(arg.cos() / 64.0, arg.sin() / 64.0));
-            }
-        }
+        let n_mat = Modulation::new(64, 128, |k, n| {
+            let arg = core::f64::consts::PI / 128.0 * (k as f64 + 0.5) * (2.0 * n as f64 - 255.0);
+            Complex::new(arg.cos() / 64.0, arg.sin() / 64.0)
+        });
         SynthesisQmf {
             v: vec![0.0; 1280],
             n_mat,
@@ -490,15 +540,7 @@ impl SynthesisQmf {
         // Shift v by 128 (discard the oldest 128 samples).
         self.v.copy_within(0..1152, 128);
         // v[n] = Σ_k Real(X[k]/64 · exp(i·π/128·(k + 0.5)(2n − 255))).
-        for n in 0..128 {
-            let row = &self.n_mat[n * 64..(n + 1) * 64];
-            let mut acc = 0.0;
-            for (k, cell) in row.iter().enumerate() {
-                let x = bands[k];
-                acc += x.re * cell.re - x.im * cell.im;
-            }
-            self.v[n] = acc;
-        }
+        self.n_mat.synthesise(bands, &mut self.v);
         // Extract g from v, window by c, and sum the ten taps.
         let mut out = [0.0f64; 64];
         for (k, o) in out.iter_mut().enumerate() {
@@ -521,9 +563,8 @@ impl SynthesisQmf {
 pub struct DownsampledSynthesisQmf {
     /// The Figure 4.44 synthesis history `v`.
     v: Vec<f64>,
-    /// Precomputed `exp(i·π/64·(k + 0.5)·(2n − 127.5)) / 64`, row-major
-    /// `[n][k]`.
-    n_mat: Vec<Complex>,
+    /// Precomputed `exp(i·π/64·(k + 0.5)·(2n − 127.5)) / 64`.
+    n_mat: Modulation,
 }
 
 impl Default for DownsampledSynthesisQmf {
@@ -536,14 +577,10 @@ impl DownsampledSynthesisQmf {
     /// A fresh downsampled synthesis bank with an all-zero history.
     #[must_use]
     pub fn new() -> Self {
-        let mut n_mat = Vec::with_capacity(64 * 32);
-        for n in 0..64 {
-            for k in 0..32 {
-                let arg =
-                    core::f64::consts::PI / 64.0 * (k as f64 + 0.5) * (2.0 * n as f64 - 127.5);
-                n_mat.push(Complex::new(arg.cos() / 64.0, arg.sin() / 64.0));
-            }
-        }
+        let n_mat = Modulation::new(32, 64, |k, n| {
+            let arg = core::f64::consts::PI / 64.0 * (k as f64 + 0.5) * (2.0 * n as f64 - 127.5);
+            Complex::new(arg.cos() / 64.0, arg.sin() / 64.0)
+        });
         DownsampledSynthesisQmf {
             v: vec![0.0; 640],
             n_mat,
@@ -559,15 +596,7 @@ impl DownsampledSynthesisQmf {
         // Shift v by 64 (discard the oldest 64 samples).
         self.v.copy_within(0..576, 64);
         // v[n] = Σ_k Real(X[k]/64 · exp(i·π/64·(k + 0.5)(2n − 127.5))).
-        for n in 0..64 {
-            let row = &self.n_mat[n * 32..(n + 1) * 32];
-            let mut acc = 0.0;
-            for (k, cell) in row.iter().enumerate() {
-                let x = bands[k];
-                acc += x.re * cell.re - x.im * cell.im;
-            }
-            self.v[n] = acc;
-        }
+        self.n_mat.synthesise(bands, &mut self.v);
         // g extraction, every-other-coefficient windowing, ten-tap sum.
         let mut out = [0.0f64; 32];
         for (k, o) in out.iter_mut().enumerate() {
