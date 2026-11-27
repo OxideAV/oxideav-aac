@@ -613,6 +613,7 @@ pub mod spectral_codebook;
 // internal — exposed for tests/fuzz; not part of the stable API
 #[doc(hidden)]
 pub mod spectral_data;
+mod spectral_fast;
 // internal — exposed for tests/fuzz; not part of the stable API
 #[doc(hidden)]
 pub mod spectrum_huffman;

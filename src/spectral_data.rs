@@ -273,9 +273,38 @@ impl SpectralData {
                 let end = group_offsets[sec.end as usize] as usize;
                 debug_assert!(end <= buf.len(), "offsets bounded by group span");
                 let mut k = start;
+                let fast = crate::spectral_fast::book(cb);
                 while k < end {
                     if k + dim > end {
                         return Err(Error::SpectralDataInvalid);
+                    }
+                    // The common case through the lookup tables; the
+                    // bit-serial path below takes the stream's last
+                    // few bits and every malformed case.
+                    if let Some(tuple) = fast.and_then(|b| b.decode(reader)) {
+                        let unsigned = fast.is_some_and(|b| b.unsigned);
+                        for (slot, &m) in buf[k..k + dim].iter_mut().zip(&tuple) {
+                            let mut v = i32::from(m);
+                            if unsigned
+                                && v != 0
+                                && reader.read_bit().map_err(|_| Error::UnexpectedEnd)?
+                            {
+                                v = -v;
+                            }
+                            *slot = v;
+                        }
+                        if cb == 11 {
+                            // §4.6.3.3: escape sequences follow the
+                            // sign bits, in y then z order.
+                            for slot in &mut buf[k..k + dim] {
+                                if slot.abs() == ESC_FLAG {
+                                    let mag = read_escape_sequence(reader)? as i32;
+                                    *slot = if *slot < 0 { -mag } else { mag };
+                                }
+                            }
+                        }
+                        k += dim;
+                        continue;
                     }
                     let idx = decode_codeword(reader, cb)?;
                     let tuple = decode_index_to_tuple(cb, idx)?;
@@ -414,11 +443,15 @@ pub(crate) fn decode_codeword(reader: &mut BitReader<'_>, cb: u8) -> Result<u32>
     }
 }
 
-/// Dispatch one `hcod[cb]` codeword write onto the per-book writer.
 /// Length in bits of spectrum book `cb`'s codeword for `idx`, read
 /// from the same Table 4.A.x row the writer emits.
 fn codeword_bits(cb: u8, idx: u32) -> Result<u32> {
-    let (len, _) = match cb {
+    Ok(u32::from(codeword(cb, idx)?.0))
+}
+
+/// The `(length, codeword)` row of spectrum book `cb` for `idx`.
+pub(crate) fn codeword(cb: u8, idx: u32) -> Result<(u8, u16)> {
+    match cb {
         1 => hcod1_encode(idx),
         2 => hcod2_encode(idx),
         3 => hcod3_encode(idx),
@@ -431,10 +464,10 @@ fn codeword_bits(cb: u8, idx: u32) -> Result<u32> {
         10 => hcod10_encode(idx),
         11 => hcod11_encode(idx),
         _ => Err(Error::SpectralDataInvalid),
-    }?;
-    Ok(u32::from(len))
+    }
 }
 
+/// Dispatch one `hcod[cb]` codeword write onto the per-book writer.
 fn write_codeword(writer: &mut BitWriter, cb: u8, idx: u32) -> Result<()> {
     match cb {
         1 => hcod1_write(writer, idx),
@@ -533,6 +566,18 @@ fn tuple_index(cb: u8, dim: usize, coeffs: &[i32]) -> Result<([i32; 4], u32, boo
 /// per nonzero coefficient of an unsigned book, and for each ESC
 /// escape its unary prefix, separator and `prefix + 4` word.
 pub(crate) fn tuple_bits(cb: u8, dim: usize, coeffs: &[i32]) -> Result<u32> {
+    if let Some(book) = crate::spectral_fast::book(cb)
+        && book.dim == dim
+        && coeffs.len() >= dim
+        && let Some(bits) = book.bits(coeffs)
+    {
+        return Ok(bits);
+    }
+    tuple_bits_plain(cb, dim, coeffs)
+}
+
+/// [`tuple_bits`] counted from the codebook rows, field by field.
+pub(crate) fn tuple_bits_plain(cb: u8, dim: usize, coeffs: &[i32]) -> Result<u32> {
     let (tuple, idx, unsigned) = tuple_index(cb, dim, coeffs)?;
     let mut bits = codeword_bits(cb, idx)?;
     if unsigned {

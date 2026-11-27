@@ -15,3 +15,7 @@ categories = ["multimedia::encoding", "multimedia::audio"]
 
 [dependencies]
 oxideav-core = "0.1"
+
+[[bench]]
+name = "codec"
+harness = false

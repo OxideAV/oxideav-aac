@@ -27,8 +27,11 @@
 //!   little-endian lengths. `dec` reads one by its extension; `enc`
 //!   writes one with `aus`.
 //! * `cmp` aligns two PCM files (lag search) and prints the lag, the RMS
-//!   and peak difference in 16-bit steps, the reference RMS and both
-//!   lengths.
+//!   and peak difference in 16-bit steps, the reference RMS, both
+//!   lengths, the channel pairing and the first file's RMS. With
+//!   `perm`, each channel of the first file is paired with the channel
+//!   of the second that fits it best (decoders order the channels of
+//!   a `program_config_element()` layout differently).
 
 use std::process::ExitCode;
 
@@ -495,26 +498,32 @@ fn compare(args: &[String]) -> Res<()> {
     }
     let win = n.min(16_384);
     let start = (n - win) / 2;
+    let perm = args.get(4).is_some_and(|s| s == "perm");
     let mut best = (f64::INFINITY, 0i64);
     // Nearest lag first, so a periodic or silent signal aligns at the
-    // smallest shift that explains it.
+    // smallest shift that explains it. Channel 0 of `a` is matched
+    // against channel 0 of `b` — or, with `perm`, against whichever
+    // channel of `b` fits best.
+    let candidates = if perm { ch } else { 1 };
     let lags = (0..=max_lag).flat_map(|l| if l == 0 { vec![0] } else { vec![-l, l] });
     for lag in lags {
-        let mut err = 0.0f64;
-        let mut cnt = 0usize;
-        for i in (start..start + win).step_by(3) {
-            let j = i as i64 + lag;
-            if j < 0 || j as usize >= nb {
-                continue;
+        for k in 0..candidates {
+            let mut err = 0.0f64;
+            let mut cnt = 0usize;
+            for i in (start..start + win).step_by(3) {
+                let j = i as i64 + lag;
+                if j < 0 || j as usize >= nb {
+                    continue;
+                }
+                let d = f64::from(a[i * ch]) - f64::from(b[j as usize * ch + k]);
+                err += d * d;
+                cnt += 1;
             }
-            let d = f64::from(a[i * ch]) - f64::from(b[j as usize * ch]);
-            err += d * d;
-            cnt += 1;
-        }
-        if cnt * 3 >= win / 2 {
-            let e = err / cnt as f64;
-            if e < best.0 * 0.999 - 1e-9 {
-                best = (e, lag);
+            if cnt * 3 >= win / 2 {
+                let e = err / cnt as f64;
+                if e < best.0 * 0.999 - 1e-9 {
+                    best = (e, lag);
+                }
             }
         }
     }
@@ -522,7 +531,7 @@ fn compare(args: &[String]) -> Res<()> {
     // Channel `c` of `a` against channel `map[c]` of `b`: identity,
     // or (with a fifth argument `perm`) the best match per channel.
     let mut map: Vec<usize> = (0..ch).collect();
-    if args.get(4).is_some_and(|s| s == "perm") {
+    if perm {
         for (c, slot) in map.iter_mut().enumerate() {
             let mut best_c = (f64::INFINITY, c);
             for k in 0..ch {
@@ -543,6 +552,7 @@ fn compare(args: &[String]) -> Res<()> {
         }
     }
     let (mut err, mut sig, mut peak, mut cnt) = (0.0f64, 0.0f64, 0i32, 0usize);
+    let mut own = 0.0f64;
     for i in 0..na {
         let j = i as i64 + lag;
         if j < 0 || j as usize >= nb {
@@ -554,6 +564,7 @@ fn compare(args: &[String]) -> Res<()> {
             let d = x - y;
             err += f64::from(d) * f64::from(d);
             sig += f64::from(y) * f64::from(y);
+            own += f64::from(x) * f64::from(x);
             peak = peak.max(d.abs());
             cnt += 1;
         }
@@ -561,10 +572,11 @@ fn compare(args: &[String]) -> Res<()> {
     let cnt = cnt.max(1) as f64;
     let map: Vec<String> = map.iter().map(usize::to_string).collect();
     println!(
-        "{lag} {:.4} {peak} {:.2} {na} {nb} {}",
+        "{lag} {:.4} {peak} {:.2} {na} {nb} {} {:.2}",
         (err / cnt).sqrt(),
         (sig / cnt).sqrt(),
-        map.join(",")
+        map.join(","),
+        (own / cnt).sqrt()
     );
     Ok(())
 }
