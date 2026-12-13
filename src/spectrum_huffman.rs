@@ -121,7 +121,7 @@
 //! | maximum codeword length| 11 bits   | Table 4.A.2 column 2 maximum |
 //! | shortest codeword      | 1 bit     | Table 4.A.2 row 40 (index 40)|
 //! | shortest codeword value| `0`       | Table 4.A.2 row 40           |
-//! | Kraft equality         | 2048 = 2¹¹| see [`hcod1_is_complete`]    |
+//! | Kraft equality         | 2048 = 2¹¹| see `hcod1_is_complete`    |
 //!
 //! Index 40 is `(w, x, y, z) = (0, 0, 0, 0)` per §4.6.3.3 — the
 //! zero-tuple gets the single-bit codeword because zero-tuples are
@@ -146,7 +146,7 @@
 //! | maximum codeword length| 9 bits    | Table 4.A.3 column 2 maximum |
 //! | shortest codeword      | 3 bits    | Table 4.A.3 row 40 (index 40)|
 //! | shortest codeword value| `0`       | Table 4.A.3 row 40           |
-//! | Kraft equality         | 512 = 2⁹  | see [`hcod2_is_complete`]    |
+//! | Kraft equality         | 512 = 2⁹  | see `hcod2_is_complete`    |
 //!
 //! Codebook 2 covers the same `3^4 = 81` signed 4-tuple universe as
 //! Codebook 1, with each coefficient in `(-1, 0, +1)`. The encoder
@@ -168,7 +168,7 @@
 //! | maximum codeword length| 16 bits    | Table 4.A.4 column 2 maximum |
 //! | shortest codeword      | 1 bit      | Table 4.A.4 row 0 (index 0)  |
 //! | shortest codeword value| `0`        | Table 4.A.4 row 0            |
-//! | Kraft equality         | 65536 = 2¹⁶| see [`hcod3_is_complete`]    |
+//! | Kraft equality         | 65536 = 2¹⁶| see `hcod3_is_complete`    |
 //!
 //! Codebook 3 is the first *unsigned* spectrum book: the Huffman
 //! codeword conveys the magnitude n-tuple (each coefficient in
@@ -195,7 +195,7 @@
 //! | maximum codeword length| 12 bits    | Table 4.A.5 column 2 maximum |
 //! | shortest codeword      | 4 bits     | Table 4.A.5 row 40 (index 40)|
 //! | shortest codeword value| `0`        | Table 4.A.5 row 40           |
-//! | Kraft equality         | 4096 = 2¹² | see [`hcod4_is_complete`]    |
+//! | Kraft equality         | 4096 = 2¹² | see `hcod4_is_complete`    |
 //!
 //! Codebook 4 shares Codebook 3's unsigned dim-4 LAV-2 tuple universe
 //! (Table 4.95 row 4 is identical to row 3 except for the `Codebook
@@ -231,7 +231,7 @@
 //! | maximum codeword length| 13 bits    | Table 4.A.6 column 2 maximum |
 //! | shortest codeword      | 1 bit      | Table 4.A.6 row 40 (index 40)|
 //! | shortest codeword value| `0`        | Table 4.A.6 row 40           |
-//! | Kraft equality         | 8192 = 2¹³ | see [`hcod5_is_complete`]    |
+//! | Kraft equality         | 8192 = 2¹³ | see `hcod5_is_complete`    |
 //!
 //! Codebook 5 is the first **pair** book — the §4.6.3.3 translation
 //! consumes two coefficients per Huffman codeword (`(y, z)`) rather
@@ -267,7 +267,7 @@
 //! | maximum codeword length| 11 bits    | Table 4.A.7 column 2 maximum |
 //! | shortest codeword      | 4 bits     | Table 4.A.7 row 40 (index 40)|
 //! | shortest codeword value| `0`        | Table 4.A.7 row 40           |
-//! | Kraft equality         | 2048 = 2¹¹| see [`hcod6_is_complete`]    |
+//! | Kraft equality         | 2048 = 2¹¹| see `hcod6_is_complete`    |
 //!
 //! ## Codebook 7 invariants (Table 4.A.8)
 //!
@@ -280,7 +280,7 @@
 //! | maximum codeword length| 12 bits    | Table 4.A.8 column 2 maximum |
 //! | shortest codeword      | 1 bit      | Table 4.A.8 row 0 (index 0)  |
 //! | shortest codeword value| `0`        | Table 4.A.8 row 0            |
-//! | Kraft equality         | 4096 = 2¹²| see [`hcod7_is_complete`]    |
+//! | Kraft equality         | 4096 = 2¹²| see `hcod7_is_complete`    |
 //!
 //! Codebook 7 is the first **unsigned pair** spectrum book — the
 //! §4.6.3.3 translation consumes two coefficients per Huffman codeword
@@ -313,7 +313,7 @@
 //! | maximum codeword length| 10 bits    | Table 4.A.9 column 2 maximum |
 //! | shortest codeword      | 3 bits     | Table 4.A.9 row 9 (index 9)  |
 //! | shortest codeword value| `0`        | Table 4.A.9 row 9            |
-//! | Kraft equality         | 1024 = 2¹⁰| see [`hcod8_is_complete`]    |
+//! | Kraft equality         | 1024 = 2¹⁰| see `hcod8_is_complete`    |
 //!
 //! Codebook 8 shares Codebook 7's unsigned pair tuple universe
 //! (Table 4.95 row 8 is identical to row 7 except for the `Codebook
@@ -351,7 +351,7 @@
 //! | maximum codeword length| 15 bits       | Table 4.A.10 column 2 maximum |
 //! | shortest codeword      | 1 bit         | Table 4.A.10 row 0 (index 0)  |
 //! | shortest codeword value| `0`           | Table 4.A.10 row 0            |
-//! | Kraft equality         | 32768 = 2¹⁵   | see [`hcod9_is_complete`]     |
+//! | Kraft equality         | 32768 = 2¹⁵   | see `hcod9_is_complete`     |
 //!
 //! Codebook 9 is the first **expanded-LAV pair** spectrum book — it
 //! steps away from the `8 × 8` unsigned pair lattice Codebooks 7 and
@@ -394,7 +394,7 @@
 //! | maximum codeword length| 12 bits       | Table 4.A.11 column 2 maximum |
 //! | shortest codeword      | 4 bits        | Table 4.A.11 row 14 (index 14)|
 //! | shortest codeword value| `0`           | Table 4.A.11 row 14           |
-//! | Kraft equality         | 4096 = 2¹²    | see [`hcod10_is_complete`]    |
+//! | Kraft equality         | 4096 = 2¹²    | see `hcod10_is_complete`    |
 //!
 //! Codebook 10 shares Codebook 9's expanded-LAV unsigned pair tuple
 //! universe (Table 4.95 row 10 is identical to row 9 except for the

@@ -133,7 +133,7 @@ pub struct PsEncoderConfig {
     /// reproduces anti-phase content through `ρ < 0`. `Auto` elects
     /// the phase layer when at least [`PHASE_ELECT_FRACTION`] of the
     /// IPD/OPD bands' energy sits in bands that are coherent
-    /// (magnitude coherence ≥ [`PHASE_MIN_COHERENCE`]) with an
+    /// (magnitude coherence ≥ `PHASE_MIN_COHERENCE`) with an
     /// inter-channel phase beyond half a Table 8.31 step — a stereo
     /// image the real coherence cannot carry. Within the phase
     /// layer, `enable_ipdopd` is sent per frame only when some band

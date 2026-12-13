@@ -38,10 +38,10 @@
 //! The two codebooks are transcribed verbatim from the human-readable
 //! ISO/IEC 14496-3:2009 normative tables:
 //!
-//! * [`RVLC_CB`] — Table 4.166 (`index`, `length`, `codeword`).
-//! * [`RVLC_FORBIDDEN`] — Table 4.167 (asymmetric / forbidden
+//! * `RVLC_CB` — Table 4.166 (`index`, `length`, `codeword`).
+//! * `RVLC_FORBIDDEN` — Table 4.167 (asymmetric / forbidden
 //!   `length`, `codeword`).
-//! * [`RVLC_ESC_CB`] — Table 4.168 (RVLC escape Huffman, 54 entries).
+//! * `RVLC_ESC_CB` — Table 4.168 (RVLC escape Huffman, 54 entries).
 //!
 //! Each was independently cross-validated against the packed
 //! binary-tree node tables staged under

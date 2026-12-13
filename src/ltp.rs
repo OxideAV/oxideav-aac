@@ -38,7 +38,7 @@
 //!   reconstruction history (see [`LtpState`]).
 //! * `MDCT(x_est)` windows `x_est` with the current frame's §4.6.11
 //!   long window and applies the §4.6.15.3.3 analysis transform
-//!   ([`crate::filterbank::forward_mdct`]).
+//!   (`crate::filterbank::forward_mdct`).
 //! * `Y_rec` is the decoded (de-interleaved, inverse-quantised)
 //!   spectrum; `X_est + Y_rec` replaces it on the sfb that carry
 //!   `ltp_long_used == 1`.
@@ -68,7 +68,7 @@ pub const LTP_SHORT_MAX_SFB: usize = 8;
 
 /// Table 4.98 — the 8-entry LTP coefficient codebook. `ltp_coef`
 /// (3 bits) indexes this table; the value is the single-tap predictor
-/// gain applied in [`LtpState::predict_long`].
+/// gain applied in `LtpState::predict_long`.
 pub const LTP_COEF: [f64; 8] = [
     0.570829, 0.696616, 0.813004, 0.911304, 0.984900, 1.067894, 1.194601, 1.369533,
 ];
@@ -96,9 +96,9 @@ pub fn ltp_coefficient(index: u8) -> Result<f64> {
 /// * `x_rec(i < 0)` — the previous fully reconstructed time-domain
 ///   output of the decoder.
 ///
-/// [`Self::history`] stores the `i < 0` region in chronological order
+/// `Self::history` stores the `i < 0` region in chronological order
 /// (oldest first), so `x_rec(j)` for `j < 0` is
-/// `history[history.len() + j]`. [`Self::aliased_tail`] stores
+/// `history[history.len() + j]`. `Self::aliased_tail` stores
 /// `x_rec(0 … N/2 − 1)`. At the start of decoding the whole buffer is
 /// zero, matching the §4.6.7.3 initialisation.
 #[derive(Clone, Debug, Default)]

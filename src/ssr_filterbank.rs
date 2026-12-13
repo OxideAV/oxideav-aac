@@ -32,7 +32,7 @@
 //!
 //! The §4.6.12.2 definitions count IPQF bands ordinally — `max_band`
 //! is defined over "the 2nd / 3rd / 4th IPQF band" — so the "even PQF
-//! band[s]" whose coefficients are reversed are the 2nd and 4th, i.e.
+//! `band[s]`" whose coefficients are reversed are the 2nd and 4th, i.e.
 //! 0-based bands 1 and 3. This is also forced by the filterbank
 //! mathematics: decimating band `B` by four spectrally inverts the
 //! odd-indexed (0-based) bands, so exactly those bands need the

@@ -23,11 +23,11 @@
 //!   `aac_frame_length`-delimited `raw_data_block()`. A leading ID3v2 tag
 //!   (the streaming-mux convention) is skipped. Every ADTS frame in the
 //!   packet is decoded in order against the persistent
-//!   [`StreamDecoder`](crate::decode::StreamDecoder), so the per-element
+//!   [`StreamDecoder`], so the per-element
 //!   filterbank / LTP / predictor state threads across packet boundaries
 //!   exactly as it does across the frames of a contiguous stream.
 //! * [`receive_frame`](Decoder::receive_frame) returns one
-//!   [`AudioFrame`] per decoded access unit: [`FRAME_LEN`] = 1024
+//!   [`AudioFrame`] per decoded access unit: [`FRAME_LEN`](crate::decode::FRAME_LEN) = 1024
 //!   samples per channel for the default frame family (960 / 512 /
 //!   480 under the §4.5.1.1 families a LATM-carried ASC can select,
 //!   2048 for a dual-rate SBR frame), in the selected sample format
@@ -37,7 +37,7 @@
 //!   `receive_frame` calls return [`Error::Eof`] once the pending queue
 //!   drains.
 //! * [`reset`](Decoder::reset) drops the persistent
-//!   [`StreamDecoder`](crate::decode::StreamDecoder) (and with it all
+//!   [`StreamDecoder`] (and with it all
 //!   §4.6.11 overlap / §4.6.7 LTP / §4.6.6 predictor memory) so the next
 //!   `send_packet` decodes as if it were the first — the trait contract
 //!   for a stateful, overlap-add codec after a container seek.
@@ -983,7 +983,7 @@ fn probe_aac(ctx: &ProbeContext) -> Confidence {
 /// packet-out adaptor over the `encoder` module's PCM→ADTS
 /// [`crate::encoder::StreamEncoder`].
 ///
-/// The probe ([`probe_aac`]) scores the ADTS syncword so a genuine ADTS
+/// The probe (`probe_aac`) scores the ADTS syncword so a genuine ADTS
 /// stream out-ranks a non-ADTS claimant on any shared tag.
 pub fn register_codecs(reg: &mut CodecRegistry) {
     let info = CodecInfo::new(CodecId::new(CODEC_ID_STR))

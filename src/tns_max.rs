@@ -51,7 +51,7 @@
 //! | 4, 17, 19, 20, 21, 22, 23 | other GA + ER variants using TNS | fourth row ("other AOT using TNS") |
 //!
 //! AOT 6 (AAC Scalable) and AOT 7 (TwinVQ) are GA dispatch targets
-//! per [`crate::asc::GA_AOTS`] but do not use the AAC TNS surface
+//! per `crate::asc::GA_AOTS` but do not use the AAC TNS surface
 //! verbatim — AOT 6 wraps an inner AAC layer (which picks its own
 //! row), and AOT 7 is a different frequency-domain codec entirely.
 //! The accessor surfaces them as the "other" row when invoked, since

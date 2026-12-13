@@ -43,13 +43,13 @@
 //! single-channel [`crate::decoded_spectrum::decode_channel_spectrum`]
 //! (which runs TNS internally at the end of its own chain). This module
 //! therefore composes the finer-grained primitives directly:
-//! [`reconstruct_pre_pair`] runs steps 2–4 for one channel, the pair
-//! tools run on both pre-TNS spectra, then [`finish_channel`] runs
+//! `reconstruct_pre_pair` runs steps 2–4 for one channel, the pair
+//! tools run on both pre-TNS spectra, then `finish_channel` runs
 //! steps 6–7 per channel.
 //!
 //! ## Scope
 //!
-//! * **LTP (§4.6.7)** is wired in for long windows: [`finish_channel`]
+//! * **LTP (§4.6.7)** is wired in for long windows: `finish_channel`
 //!   runs the §4.6.7.4.1 / Figure 4.30 block order — long-term
 //!   synthesis (with the all-zero TNS analysis filter on `X_est`)
 //!   *before* the §4.6.9 TNS synthesis filter — and advances the
@@ -58,7 +58,7 @@
 //!   remain out of scope (the predictor is left off for those, per the
 //!   §4.6.7.1 long-window restriction).
 //! * **Frequency-domain prediction (§4.6.6)** is wired in for the AAC
-//!   Main object type (AOT 1): [`finish_channel`] runs the
+//!   Main object type (AOT 1): `finish_channel` runs the
 //!   §4.6.6.3.2.1 backward-adaptive predictor bank
 //!   ([`crate::predictor::PredictorBank`]) on every long frame *before*
 //!   §4.6.7 LTP / §4.6.9 TNS, adding `x_est + y_rec` on the signalled
@@ -68,7 +68,7 @@
 //!   exclusive by object type (AOT 1 carries no `ltp_data`), so only one
 //!   predictor ever fires per channel.
 //! * **SSR gain control (§4.6.12)** is wired in for the SSR object
-//!   type (AOT 3): [`finish_channel`] replaces the §4.6.11 filterbank
+//!   type (AOT 3): `finish_channel` replaces the §4.6.11 filterbank
 //!   with the per-channel [`crate::ssr::SsrChannelDecoder`] pipeline —
 //!   the §4.6.12.1 four-band front-half filterbank, the §4.6.12.3 gain
 //!   compensation/overlap driven by the frame's `gain_control_data()`,

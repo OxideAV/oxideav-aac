@@ -13,7 +13,7 @@
 //!   General Audio audio-object types (AOTs 1, 2, 3, 4, 6, 7, 17, 19,
 //!   20, 21, 22, 23) and the hierarchical SBR (AOT 5) / PS (AOT 29)
 //!   outer-wrapper unwrap. Embeds an inline
-//!   [`pce::Pce`](pce::Pce) when `channelConfiguration == 0`.
+//!   [`pce::Pce`] when `channelConfiguration == 0`.
 //!   **Round 177** extends the GA body with the `extensionFlag == 1`
 //!   subtree (Table 4.1: AOT 22's `numOfSubFrame` + `layer_length`;
 //!   the AOT-17 / 19 / 20 / 23 resilience triplet; the
@@ -28,7 +28,7 @@
 //!   `syncExtensionType == 0x2b7` implicit-SBR probe (§1.6.5):
 //!   when the outer AOT is **not** the explicit SBR (5) or PS (29)
 //!   wrapper and the carrier has at least 16 bits remaining,
-//!   [`AudioSpecificConfig::parse`] now reads an 11-bit
+//!   [`AudioSpecificConfig::parse`](crate::asc::AudioSpecificConfig::parse) now reads an 11-bit
 //!   `syncExtensionType` field. On a `0x2b7` match it consumes the
 //!   nested `GetAudioObjectType()` plus either the SBR branch
 //!   (`sbrPresentFlag`, optional `extensionSamplingFrequencyIndex`,

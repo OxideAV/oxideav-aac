@@ -342,7 +342,7 @@ pub fn collect_block_regions(
 /// `aac_frame_length` grown by the 2 CRC bytes, and the Table 1.A.8
 /// `crc_check` computed over the §8.1.1.1 region inserted between the
 /// header and the payload. Every other header bit (including the
-/// fields [`AdtsHeader::parse`] does not surface) is preserved
+/// fields [`AdtsHeader::parse`](crate::adts::AdtsHeader::parse) does not surface) is preserved
 /// verbatim.
 ///
 /// A frame that already carries a CRC is returned unchanged. A

@@ -81,7 +81,7 @@
 //! body's "presence" flags); each subsequent 8-bit-wide field set
 //! is `n++`. [`ExtensionPayload::parse`] and [`ExtensionPayload::write`]
 //! both expose this byte count via the returned
-//! [`ExtensionPayload::bytes_consumed`] / [`ExtensionPayload::byte_length`]
+//! `ExtensionPayload::bytes_consumed` / [`ExtensionPayload::byte_length`]
 //! accessors.
 //!
 //! ## What this module does *not* cover

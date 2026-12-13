@@ -1064,7 +1064,7 @@ impl StreamDecoder {
     /// Scope: the ER AAC LC (AOT 17), ER AAC LTP (AOT 19) and ER AAC
     /// LD (AOT 23) object types — the three §4.4.2.3 Table 4.19
     /// payloads — and ER AAC ELD (AOT 39) without the resilience tools
-    /// or low-delay SBR (see [`Self::decode_eld_elements`]). ER AAC
+    /// or low-delay SBR (see `Self::decode_eld_elements`). ER AAC
     /// scalable (AOT 20) rides its own layered
     /// `aac_scalable_main_element()` walk (see [`crate::scalable`])
     /// and is rejected here with [`Error::NotImplemented`]. For

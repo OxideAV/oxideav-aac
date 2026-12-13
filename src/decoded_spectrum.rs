@@ -165,8 +165,8 @@ pub fn quant_to_spec(groups: &[Vec<f64>], ics_info: &IcsInfo, fs_index: u8) -> R
 /// `spec[w * window_len ..]`) — the §4.6.11 filterbank's input.
 ///
 /// Errors propagate from the composed stages: see
-/// [`apply_pulse_data`], [`accumulate`], [`rescale_spectrum`],
-/// [`quant_to_spec`], and [`tns_decode_frame`].
+/// `apply_pulse_data`, [`accumulate`], [`rescale_spectrum`],
+/// [`quant_to_spec`], and `tns_decode_frame`.
 pub fn decode_channel_spectrum(
     body: &IcsBody,
     ics_info: &IcsInfo,

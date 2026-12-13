@@ -175,7 +175,7 @@ fn decide_window(region: &[f64], max_order: usize) -> Option<WindowDecision> {
 /// prediction-gain threshold, one upward filter covering the full
 /// §4.6.9.3-clamped band range is quantised into Table 4.54 wire
 /// fields; the whole-frame [`TnsData`] is then run through
-/// [`tns_analysis_frame`] — deriving the LPC from the **wire**
+/// `tns_analysis_frame` — deriving the LPC from the **wire**
 /// coefficient values exactly as the decoder's `tns_decode_frame`
 /// will — so the applied analysis filter and the decoder's synthesis
 /// filter are exact inverses.

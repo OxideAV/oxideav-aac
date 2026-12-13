@@ -12,8 +12,8 @@
 //!
 //! This module decodes the transport structure end to end for the AAC
 //! case — the configuration ([`StreamMuxConfig`], Table 1.42), the
-//! per-subframe payload lengths ([`PayloadLengthInfo`], Table 1.44),
-//! and the multiplexed AAC access units ([`PayloadMux`], Table 1.45) —
+//! per-subframe payload lengths (`PayloadLengthInfo`, Table 1.44),
+//! and the multiplexed AAC access units (`PayloadMux`, Table 1.45) —
 //! and hands the recovered raw-data-block byte slices to the
 //! [`crate::decode::StreamDecoder`] / [`crate::raw_data_block`] layer.
 //!
@@ -383,7 +383,7 @@ impl StreamMuxConfig {
 /// §1.7.3 signalling cap: `numChunk` is 4-bit (max chunk index 15).
 const MAX_NUM_CHUNK_INDEX: u32 = 15;
 
-/// One recovered MPEG-4 Audio payload from a [`PayloadMux`] — the raw
+/// One recovered MPEG-4 Audio payload from a `PayloadMux` — the raw
 /// access-unit bytes for a single `(subframe, prog, lay)` slot. For an
 /// AAC layer these bytes are the §4.4.2.1 `raw_data_block()` that the
 /// [`crate::decode::StreamDecoder`] / [`crate::raw_data_block`] layer

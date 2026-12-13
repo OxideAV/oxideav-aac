@@ -32,14 +32,14 @@
 //!   (extended while transients continue), and the run exits through
 //!   `LONG_STOP`. All windows are the §4.6.11.3.2 sine shape. Within
 //!   an `EIGHT_SHORT` frame the §4.5.2.3.4 `scale_factor_grouping`
-//!   decision ([`decide_short_grouping`]) merges envelope-alike
+//!   decision (`decide_short_grouping`) merges envelope-alike
 //!   adjacent windows into shared window groups (one scalefactor /
 //!   section track per group, §4.5.2.3.5 interleaved transmission
 //!   order) — the attack window's energy jump keeps it in its own
 //!   group.
 //! * **Analysis filterbank** — the §4.6.11.3.1 forward MDCT (the
 //!   transform whose windowed overlap-add against the decoder's IMDCT
-//!   is unity — the same [`crate::filterbank::forward_mdct`] the
+//!   is unity — the same `crate::filterbank::forward_mdct` the
 //!   §4.6.7 LTP loop uses). Long frames run one 2048-point transform
 //!   under the sequence's composite window; `EIGHT_SHORT` frames run
 //!   eight 256-point transforms at offsets `448 + j·128` within the
@@ -74,7 +74,7 @@
 //!   of same-class bands, the single Table 4.95 book (1..=11) whose
 //!   *actual* coded size — Huffman codewords + sign bits + escapes,
 //!   measured with the real tuple writer — plus the `section_data()`
-//!   header overhead is minimal (see [`optimize_group_sections`]).
+//!   header overhead is minimal (see `optimize_group_sections`).
 //!   This subsumes the classic smallest-LAV-fit + merge-equal-books
 //!   rule and additionally exploits the signed/unsigned sibling
 //!   books and header-saving LAV upgrades.
@@ -84,11 +84,11 @@
 //!   `pulse_data()` variant: up to four outliers are reduced toward
 //!   zero to the magnitude floor of the rest of the band (4-bit
 //!   `amp` reach) and the `(offset, amp)` chain rides the pulse
-//!   record ([`extract_pulse_candidate`] picks the best-saving band
+//!   record (`extract_pulse_candidate` picks the best-saving band
 //!   by per-band measured cost). The decoder's §4.6.3.3 fix-up
 //!   restores the *identical* quantized spectrum before
 //!   dequantization, so the choice is purely a noiseless-coding one
-//!   and is settled end-to-end by [`channel_wire_bits`] — the
+//!   and is settled end-to-end by `channel_wire_bits` — the
 //!   variant is kept only when the whole channel stream measures
 //!   smaller.
 //! * **Stereo** — a CPE with `common_window == 1` (one shared
@@ -104,7 +104,7 @@
 //!   mask when mixed, `0` when no band benefits. `EIGHT_SHORT`
 //!   frames decide per `(window group, sfb)` under the pair's joint
 //!   grouping — the Table 4.5 `ms_used[g][sfb]` granularity
-//!   ([`ms_decide_short`]).
+//!   (`ms_decide_short`).
 //! * **Intensity stereo (§4.6.8.2, opt-in)** — with
 //!   [`StreamEncoder::set_intensity_stereo`], a high-frequency
 //!   long-frame CPE band whose channels correlate above
@@ -362,7 +362,7 @@ impl EncoderConfig {
     }
 
     /// The default coded bandwidth for this rate (see
-    /// [`BANDWIDTH_HZ_PER_BPS`]): `0.26 Hz` per bit/s of per-channel
+    /// `BANDWIDTH_HZ_PER_BPS`): `0.26 Hz` per bit/s of per-channel
     /// rate — 8.3 kHz at 32 kbps per channel, 12.5 kHz at 48,
     /// 16.6 kHz at 64, the full 20 kHz from 77 kbps per channel.
     #[must_use]
