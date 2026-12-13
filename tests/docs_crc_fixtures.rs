@@ -1,3 +1,5 @@
+//! Run the separate corpus checks with `cargo test --test docs_crc_fixtures -- --ignored`.
+//!
 //! CRC-bearing docs fixtures — the `EXT_SBR_DATA_CRC` (type 14) and
 //! ADTS `error_check()` streams the encoder corpus cannot produce
 //! (per `docs/audio/aac/cce-hcr-ssr-fixtures.md` §4/§6: no available
@@ -20,9 +22,7 @@
 //! that each derived stream decodes bit-identically to its source
 //! fixture, and that the staged bytes equal the in-code rewrite (the
 //! recipe is the test itself; regenerate with
-//! `OXIDEAV_AAC_STAGE_FIXTURES=1 cargo test --test docs_crc_fixtures`).
-//! When the docs corpus is not checked out (standalone-repo CI) every
-//! test logs a skip and passes.
+//! `OXIDEAV_AAC_STAGE_FIXTURES=1 cargo test --test docs_crc_fixtures -- --ignored`).
 
 use std::fs;
 use std::path::PathBuf;
@@ -224,16 +224,9 @@ fn rewrite_sbr_to_crc(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Load a source fixture's `input.aac`, or log a skip.
-fn source_input(name: &str) -> Option<Vec<u8>> {
+fn source_input(name: &str) -> Vec<u8> {
     let path = fixtures_root().join(name).join("input.aac");
-    match fs::read(&path) {
-        Ok(d) => Some(d),
-        Err(_) => {
-            eprintln!("skip: missing {}", path.display());
-            None
-        }
-    }
+    fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 /// Stage (env-gated) or pin the derived fixture bytes, then check the
@@ -245,13 +238,12 @@ fn stage_or_pin(name: &str, derived: &[u8], source: &[u8]) {
         fs::create_dir_all(&dir).unwrap();
         fs::write(&input, derived).unwrap();
         eprintln!("staged {} ({} bytes)", input.display(), derived.len());
-    } else if let Ok(staged) = fs::read(&input) {
+    } else {
+        let staged = fs::read(&input).unwrap_or_else(|e| panic!("{}: {e}", input.display()));
         assert_eq!(
             staged, derived,
             "{name}: staged input.aac differs from the in-code rewrite"
         );
-    } else {
-        eprintln!("skip: {} not staged yet", input.display());
     }
 
     // Protection must be transparent: identical PCM, frame for frame.
@@ -267,10 +259,9 @@ fn stage_or_pin(name: &str, derived: &[u8], source: &[u8]) {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/aac/fixtures checkout"]
 fn adts_crc_fixture_matches_rewrite_and_decodes_identically() {
-    let Some(source) = source_input("aac-lc-stereo-44100-128kbps-adts") else {
-        return;
-    };
+    let source = source_input("aac-lc-stereo-44100-128kbps-adts");
     let derived = protect_adts_stream(&source).unwrap();
     let (h, off) = AdtsHeader::parse(&derived).unwrap();
     assert!(!h.protection_absent);
@@ -279,10 +270,9 @@ fn adts_crc_fixture_matches_rewrite_and_decodes_identically() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/aac/fixtures checkout"]
 fn sbr_crc_fixture_matches_rewrite_and_decodes_identically() {
-    let Some(source) = source_input("he-aac-v1-stereo-44100-32kbps-adts") else {
-        return;
-    };
+    let source = source_input("he-aac-v1-stereo-44100-32kbps-adts");
     let derived = rewrite_sbr_to_crc(&source);
     // The rewrite produced dual-rate SBR output (22.05 kHz core →
     // 44.1 kHz) with verified CRCs on every frame (decode_all would
@@ -293,13 +283,12 @@ fn sbr_crc_fixture_matches_rewrite_and_decodes_identically() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/aac/fixtures checkout"]
 fn sbr_crc_fixture_corruption_is_rejected() {
     // The derived stream's CRC gate actually fires: flip a bit inside
     // the first frame's SBR payload region (after the FIL's CRC
     // field) and expect the decode to fail.
-    let Some(source) = source_input("he-aac-v1-stereo-44100-32kbps-adts") else {
-        return;
-    };
+    let source = source_input("he-aac-v1-stereo-44100-32kbps-adts");
     let derived = rewrite_sbr_to_crc(&source);
 
     // Find the first frame's FIL body: walk elements until Fill.

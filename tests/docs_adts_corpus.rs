@@ -1,3 +1,5 @@
+//! Run the separate corpus checks with `cargo test --test docs_adts_corpus -- --ignored`.
+//!
 //! Structural decode tests against the `docs/audio/aac/fixtures/`
 //! ADTS corpus.
 //!
@@ -21,11 +23,6 @@
 //!   least one non-silent spectrum, and per-coefficient magnitudes
 //!   stay below the §4.6.1.3 / §4.6.2.3.3 worst-case bound
 //!   8191^(4/3) · 2^(0.25·(255−100)) ≈ 2^56).
-//!
-//! `oxideav-aac` is its own repository and `docs/` is checked into
-//! the workspace umbrella, not the standalone crate. When the
-//! fixtures are missing the test logs `skip <name>: missing ...` and
-//! returns success, so CI stays clean for both layouts.
 
 use std::fs;
 use std::path::PathBuf;
@@ -160,17 +157,9 @@ fn decode_cpe(reader: &mut BitReader<'_>, aot: u8, fs: u8, stats: &mut Stats, co
     }
 }
 
-/// Decode one fixture end to end; returns `None` when the fixture
-/// file is not present (standalone-repo CI layout).
-fn decode_fixture(name: &str) -> Option<Stats> {
+fn decode_fixture(name: &str) -> Stats {
     let path = fixture_path(name);
-    let data = match fs::read(&path) {
-        Ok(d) => d,
-        Err(_) => {
-            eprintln!("skip {name}: missing {}", path.display());
-            return None;
-        }
-    };
+    let data = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let data = skip_id3v2(&data);
 
     let mut stats = Stats::default();
@@ -229,17 +218,14 @@ fn decode_fixture(name: &str) -> Option<Stats> {
         pos += frame_len;
     }
     assert_eq!(pos, data.len(), "{name}: trailing bytes after last frame");
-    Some(stats)
+    stats
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/aac/fixtures checkout"]
 fn adts_corpus_decodes_with_plausible_energy() {
-    let mut decoded_any = false;
     for &name in ADTS_FIXTURES {
-        let Some(stats) = decode_fixture(name) else {
-            continue;
-        };
-        decoded_any = true;
+        let stats = decode_fixture(name);
         assert!(stats.frames > 1, "{name}: only {} frames", stats.frames);
         assert!(
             stats.channels_decoded >= stats.frames,
@@ -264,8 +250,5 @@ fn adts_corpus_decodes_with_plausible_energy() {
             stats.total_energy,
             stats.peak_abs
         );
-    }
-    if !decoded_any {
-        eprintln!("docs fixtures unavailable; structural corpus pass skipped");
     }
 }

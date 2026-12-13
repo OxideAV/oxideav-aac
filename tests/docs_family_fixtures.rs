@@ -1,3 +1,5 @@
+//! Run the separate corpus checks with `cargo test --test docs_family_fixtures -- --ignored`.
+//!
 //! Writer-assembled §4.5.1.1 frame-length-family docs fixtures — the
 //! 960/120-line AAC-LC family and the ER AAC LD 512/480-line families
 //! (§4.6.17), none of which any available encoder produces in a form
@@ -22,12 +24,10 @@
 //! form is externally corroborated everywhere the deployed ecosystem
 //! implements the family at all.
 //!
-//! Regenerate with
-//! `OXIDEAV_AAC_STAGE_FIXTURES=1 cargo test --test docs_family_fixtures`;
-//! without the variable each test pins the staged bytes against the
-//! in-code recipe and the staged `expected.wav` against a fresh
-//! decode, and skips cleanly when the docs corpus is absent
-//! (standalone-repo CI).
+//! Run the generated recipe checks with a normal test invocation.
+//! To regenerate the separate corpus, set OXIDEAV_AAC_STAGE_FIXTURES=1
+//! when running the ignored tests. Otherwise those tests require both
+//! the staged input and expected WAV for every recipe.
 
 use std::fs;
 use std::path::PathBuf;
@@ -106,35 +106,30 @@ fn stage_or_pin(name: &str, input_name: &str, input: &[u8], pcm: &[i16], ch: u16
         );
         return;
     }
-    match (fs::read(&input_path), fs::read(&wav_path)) {
-        (Ok(staged_in), Ok(staged_wav)) => {
-            assert_eq!(
-                staged_wav, wav,
-                "{name}: staged expected.wav differs from a fresh decode"
-            );
-            if staged_in != input && rewired_wire(name) {
-                // The staged input predates the §4.5.2.4.2 ER
-                // category-order rewire of the LD TNS record: the
-                // record moved, the filter did not, so the PCM above
-                // must (and does) still match. Re-stage with
-                // OXIDEAV_AAC_STAGE_FIXTURES=1.
-                eprintln!("note: {name}: staged {input_name} predates the ER TNS rewire");
-                return;
-            }
-            assert_eq!(
-                staged_in, input,
-                "{name}: staged {input_name} differs from the in-code recipe"
-            );
-        }
-        _ => eprintln!("skip: {} not staged yet", dir.display()),
+    let staged_in =
+        fs::read(&input_path).unwrap_or_else(|e| panic!("{}: {e}", input_path.display()));
+    let staged_wav = fs::read(&wav_path).unwrap_or_else(|e| panic!("{}: {e}", wav_path.display()));
+    assert_eq!(
+        staged_wav, wav,
+        "{name}: staged expected.wav differs from a fresh decode"
+    );
+    if staged_in != input {
+        // Two legacy LD fixtures predate the ER TNS category-order change.
+        // Require the known pair of legacy/current wire images in addition
+        // to the full PCM match. Remove this branch after re-staging.
+        use oxideav_aac::crc::{CrcPoly, crc_bytes};
+        let fingerprint = |data: &[u8]| (data.len(), crc_bytes(CrcPoly::Crc32, data));
+        let expected = match name {
+            "aac-ld-480-writer-loas" => ((471, 0xbb93_2371), (471, 0x145d_4060)),
+            "aac-ld-512-writer-loas" => ((457, 0x6db2_0d59), (458, 0x27d8_1105)),
+            _ => panic!("{name}: staged {input_name} differs from the in-code recipe"),
+        };
+        assert_eq!(
+            (fingerprint(&staged_in), fingerprint(input)),
+            expected,
+            "{name}: unknown wire change"
+        );
     }
-}
-
-/// Fixtures whose staged input carries the pre-r483 ER TNS placement
-/// (syntax order, 1 / 4 / 3 widths) — their PCM is unchanged by the
-/// rewire, their bytes are not.
-fn rewired_wire(name: &str) -> bool {
-    matches!(name, "aac-ld-512-writer-loas" | "aac-ld-480-writer-loas")
 }
 
 // ==================================================================
@@ -539,6 +534,10 @@ fn decode_loas(stream: &[u8], expect_frames: usize, samples_per_frame: usize) ->
 
 #[test]
 fn lc960_fixture_recipe_decodes() {
+    lc960_fixture();
+}
+
+fn lc960_fixture() -> (Vec<u8>, Vec<i16>) {
     let payloads = build_lc960_payloads();
     let loas = wrap_loas(&payloads, AOT_LC, FrameFamily::Lc960);
     let pcm = decode_loas(&loas, payloads.len(), 960);
@@ -556,6 +555,13 @@ fn lc960_fixture_recipe_decodes() {
     }
     assert_eq!(pcm, direct, "LOAS vs direct raw_data_block decode");
 
+    (loas, pcm)
+}
+
+#[test]
+#[ignore = "requires the separate docs/audio/aac/fixtures checkout"]
+fn lc960_matches_staged_fixture() {
+    let (loas, pcm) = lc960_fixture();
     stage_or_pin(
         "aac-lc-960-writer-loas",
         "input.latm",
@@ -568,6 +574,10 @@ fn lc960_fixture_recipe_decodes() {
 
 #[test]
 fn ld512_fixture_recipe_decodes() {
+    ld512_fixture();
+}
+
+fn ld512_fixture() -> (Vec<u8>, Vec<i16>) {
     let payloads = build_ld_payloads(FrameFamily::Ld512);
     let loas = wrap_loas(&payloads, AOT_ER_LD, FrameFamily::Ld512);
     let pcm = decode_loas(&loas, payloads.len(), 512);
@@ -604,6 +614,13 @@ fn ld512_fixture_recipe_decodes() {
         "ltp_lag_update repeat must decode like the explicit lag"
     );
 
+    (loas, pcm)
+}
+
+#[test]
+#[ignore = "requires the separate docs/audio/aac/fixtures checkout"]
+fn ld512_matches_staged_fixture() {
+    let (loas, pcm) = ld512_fixture();
     stage_or_pin(
         "aac-ld-512-writer-loas",
         "input.latm",
@@ -616,9 +633,20 @@ fn ld512_fixture_recipe_decodes() {
 
 #[test]
 fn ld480_fixture_recipe_decodes() {
+    ld480_fixture();
+}
+
+fn ld480_fixture() -> (Vec<u8>, Vec<i16>) {
     let payloads = build_ld_payloads(FrameFamily::Ld480);
     let loas = wrap_loas(&payloads, AOT_ER_LD, FrameFamily::Ld480);
     let pcm = decode_loas(&loas, payloads.len(), 480);
+    (loas, pcm)
+}
+
+#[test]
+#[ignore = "requires the separate docs/audio/aac/fixtures checkout"]
+fn ld480_matches_staged_fixture() {
+    let (loas, pcm) = ld480_fixture();
     stage_or_pin(
         "aac-ld-480-writer-loas",
         "input.latm",

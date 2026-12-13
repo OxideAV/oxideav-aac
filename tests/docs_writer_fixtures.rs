@@ -1,3 +1,5 @@
+//! Run the separate corpus checks with `cargo test --test docs_writer_fixtures -- --ignored`.
+//!
 //! Writer-assembled CCE / HCR / SSR docs fixtures — the three decoder
 //! paths `docs/audio/aac/cce-hcr-ssr-fixtures.md` records as
 //! fixture-gapped (no open encoder produces a CCE, an ER-AAC-LC HCR
@@ -7,12 +9,10 @@
 //! `docs/audio/aac/fixtures/` together with the decoder's PCM as
 //! `expected.wav` (flagged writer-assembled in its notes.md).
 //!
-//! Regenerate with
-//! `OXIDEAV_AAC_STAGE_FIXTURES=1 cargo test --test docs_writer_fixtures`;
-//! without the variable each test pins the staged bytes against the
-//! in-code recipe and the staged `expected.wav` against a fresh
-//! decode, and skips cleanly when the docs corpus is absent
-//! (standalone-repo CI).
+//! Run the generated recipe checks with a normal test invocation.
+//! To regenerate the separate corpus, set OXIDEAV_AAC_STAGE_FIXTURES=1
+//! when running the ignored tests. Otherwise those tests require both
+//! the staged input and expected WAV for every recipe.
 //!
 //! Beyond the pinning, each builder carries its own oracle:
 //!
@@ -110,19 +110,17 @@ fn stage_or_pin(name: &str, input_name: &str, input: &[u8], pcm: &[i16], ch: u16
         );
         return;
     }
-    match (fs::read(&input_path), fs::read(&wav_path)) {
-        (Ok(staged_in), Ok(staged_wav)) => {
-            assert_eq!(
-                staged_in, input,
-                "{name}: staged {input_name} differs from the in-code recipe"
-            );
-            assert_eq!(
-                staged_wav, wav,
-                "{name}: staged expected.wav differs from a fresh decode"
-            );
-        }
-        _ => eprintln!("skip: {} not staged yet", dir.display()),
-    }
+    let staged_in =
+        fs::read(&input_path).unwrap_or_else(|e| panic!("{}: {e}", input_path.display()));
+    let staged_wav = fs::read(&wav_path).unwrap_or_else(|e| panic!("{}: {e}", wav_path.display()));
+    assert_eq!(
+        staged_wav, wav,
+        "{name}: staged expected.wav differs from a fresh decode"
+    );
+    assert_eq!(
+        staged_in, input,
+        "{name}: staged {input_name} differs from the in-code recipe"
+    );
 }
 
 // ==================================================================
@@ -521,12 +519,17 @@ fn build_cce_stream(with_cce: bool) -> Vec<u8> {
 
 #[test]
 fn cce_fixture_recipe_decodes_and_couples() {
+    cce_fixture();
+}
+
+fn cce_fixture() -> (Vec<u8>, Vec<i16>) {
     let stream = build_cce_stream(true);
     let baseline = build_cce_stream(false);
 
     let frames = StreamDecoder::new().decode_all(&stream).unwrap();
     let base = StreamDecoder::new().decode_all(&baseline).unwrap();
     assert_eq!(frames.len(), 9);
+    assert_eq!(base.len(), frames.len());
     let mut pcm = Vec::new();
     for (i, (f, b)) in frames.iter().zip(base.iter()).enumerate() {
         assert_eq!(f.channels, 3, "frame {i}");
@@ -537,6 +540,13 @@ fn cce_fixture_recipe_decodes_and_couples() {
         assert_ne!(f.pcm, b.pcm, "frame {i}: coupling had no effect");
         pcm.extend_from_slice(&f.pcm);
     }
+    (stream, pcm)
+}
+
+#[test]
+#[ignore = "requires the separate docs/audio/aac/fixtures checkout"]
+fn cce_matches_staged_fixture() {
+    let (stream, pcm) = cce_fixture();
     stage_or_pin(
         "aac-cce-writer-assembled",
         "input.aac",
@@ -689,6 +699,10 @@ fn wrap_loas(payloads: &[Vec<u8>]) -> Vec<u8> {
 
 #[test]
 fn hcr_fixture_recipe_matches_plain_decode() {
+    hcr_fixture();
+}
+
+fn hcr_fixture() -> (Vec<u8>, Vec<i16>) {
     let payloads: Vec<Vec<u8>> = HCR_FRAME_CBS
         .iter()
         .enumerate()
@@ -714,6 +728,13 @@ fn hcr_fixture_recipe_matches_plain_decode() {
         assert!(frame.pcm.iter().any(|&s| s != 0), "frame {i} silent");
         pcm.extend_from_slice(&frame.pcm);
     }
+    (loas, pcm)
+}
+
+#[test]
+#[ignore = "requires the separate docs/audio/aac/fixtures checkout"]
+fn hcr_matches_staged_fixture() {
+    let (loas, pcm) = hcr_fixture();
     stage_or_pin("aac-er-hcr-loas", "input.latm", &loas, &pcm, 1, SAMPLE_RATE);
 }
 
@@ -814,6 +835,10 @@ fn build_ssr_stream(active: bool) -> (Vec<u8>, Vec<WindowSequence>) {
 
 #[test]
 fn ssr_fixture_recipe_decodes_with_gain_control() {
+    ssr_fixture();
+}
+
+fn ssr_fixture() -> (Vec<u8>, Vec<i16>) {
     let (stream, seqs) = build_ssr_stream(true);
     let (baseline, _) = build_ssr_stream(false);
 
@@ -840,6 +865,13 @@ fn ssr_fixture_recipe_decodes_with_gain_control() {
     );
     // The non-unity ladders must actually modulate the output.
     assert!(any_diff, "gain ladders had no effect");
+    (stream, pcm)
+}
+
+#[test]
+#[ignore = "requires the separate docs/audio/aac/fixtures checkout"]
+fn ssr_matches_staged_fixture() {
+    let (stream, pcm) = ssr_fixture();
     stage_or_pin(
         "aac-ssr-gain-control-adts",
         "input.aac",
