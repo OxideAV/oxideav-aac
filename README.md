@@ -20,7 +20,7 @@ audio only. ER BSAC still lacks PCM output. See the
 
 ```toml
 [dependencies]
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 oxideav-aac = "0.1.7"
 ```
 
